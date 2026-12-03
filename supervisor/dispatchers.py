@@ -420,7 +420,9 @@ class PEventListenerDispatcher(PDispatcher):
                         )
                     self._change_listener_state(EventListenerStates.UNKNOWN)
                     self.state_buffer = b''
-                    notify(EventRejectedEvent(process, process.event))
+                    notify(EventRejectedEvent(
+                        process, process.event,
+                        getattr(process, 'event_delivery_token', None)))
                     process.event = None
                     return
 
@@ -446,19 +448,25 @@ class PEventListenerDispatcher(PDispatcher):
         process = self.process
         procname = process.config.name
         logger = process.config.options.logger
+        token = getattr(process, 'event_delivery_token', None)
 
         try:
             self.process.group.config.result_handler(process.event, result)
             logger.debug('%s: event was processed' % procname)
             self._change_listener_state(EventListenerStates.ACKNOWLEDGED)
+            # only now, with the result collected and the result handler
+            # accepting it, may the pool release the event's slot
+            group = getattr(process, 'group', None)
+            if group is not None and hasattr(group, 'acknowledge_event'):
+                group.acknowledge_event(process, process.event, token)
         except RejectEvent:
             logger.warn('%s: event was rejected' % procname)
             self._change_listener_state(EventListenerStates.ACKNOWLEDGED)
-            notify(EventRejectedEvent(process, process.event))
+            notify(EventRejectedEvent(process, process.event, token))
         except:
             logger.warn('%s: event caused an error' % procname)
             self._change_listener_state(EventListenerStates.UNKNOWN)
-            notify(EventRejectedEvent(process, process.event))
+            notify(EventRejectedEvent(process, process.event, token))
 
     def _change_listener_state(self, new_state):
         process = self.process

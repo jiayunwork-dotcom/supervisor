@@ -2801,6 +2801,47 @@ class ServerOptionsTests(unittest.TestCase):
             self.assertEqual(exc.args[0], '[eventlistener:dog] section sets '
                 'invalid buffer_size (0)')
 
+    def test_event_listener_pool_preserve_pending_defaults_false(self):
+        text = lstrip("""\
+        [eventlistener:dog]
+        events=EVENT
+        command = /bin/dog
+        """)
+        from supervisor.options import UnhosedConfigParser
+        config = UnhosedConfigParser()
+        config.read_string(text)
+        instance = self._makeOne()
+        gconfigs = instance.process_groups_from_parser(config)
+        self.assertEqual(gconfigs[0].preserve_pending, False)
+
+    def test_event_listener_pool_preserve_pending_true(self):
+        text = lstrip("""\
+        [eventlistener:dog]
+        events=EVENT
+        command = /bin/dog
+        preserve_pending = true
+        """)
+        from supervisor.options import UnhosedConfigParser
+        config = UnhosedConfigParser()
+        config.read_string(text)
+        instance = self._makeOne()
+        gconfigs = instance.process_groups_from_parser(config)
+        self.assertEqual(gconfigs[0].preserve_pending, True)
+
+    def test_event_listener_pool_preserve_pending_invalid(self):
+        text = lstrip("""\
+        [eventlistener:dog]
+        events=EVENT
+        command = /bin/dog
+        preserve_pending = maybe
+        """)
+        from supervisor.options import UnhosedConfigParser
+        config = UnhosedConfigParser()
+        config.read_string(text)
+        instance = self._makeOne()
+        self.assertRaises(ValueError,
+                          instance.process_groups_from_parser, config)
+
     def test_event_listener_pool_disallows_redirect_stderr(self):
         text = lstrip("""\
         [eventlistener:dog]
@@ -3830,10 +3871,11 @@ class EventListenerPoolConfigTests(unittest.TestCase):
         return EventListenerPoolConfig
 
     def _makeOne(self, options, name, priority, process_configs, buffer_size,
-                 pool_events, result_handler):
+                 pool_events, result_handler, preserve_pending=False):
         return self._getTargetClass()(options, name, priority,
                                       process_configs, buffer_size,
-                                      pool_events, result_handler)
+                                      pool_events, result_handler,
+                                      preserve_pending)
 
     def test_after_setuid(self):
         options = DummyOptions()
@@ -3849,6 +3891,18 @@ class EventListenerPoolConfigTests(unittest.TestCase):
         group = instance.make_group()
         from supervisor.process import EventListenerPool
         self.assertEqual(group.__class__, EventListenerPool)
+
+    def test_preserve_pending_equality(self):
+        options = DummyOptions()
+        pconfigs = [DummyPConfig(options, 'process1', '/bin/process1')]
+        one = self._makeOne(options, 'name', 999, pconfigs, 1, [], None,
+                            preserve_pending=True)
+        two = self._makeOne(options, 'name', 999, pconfigs, 1, [], None,
+                            preserve_pending=True)
+        three = self._makeOne(options, 'name', 999, pconfigs, 1, [], None,
+                              preserve_pending=False)
+        self.assertEqual(one, two)
+        self.assertNotEqual(one, three)
 
 class FastCGIGroupConfigTests(unittest.TestCase):
     def _getTargetClass(self):

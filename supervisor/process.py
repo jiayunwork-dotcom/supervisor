@@ -644,7 +644,9 @@ class Subprocess(object):
         if self.event is not None:
             # Note: this should only be true if we were in the BUSY
             # state when finish() was called.
-            events.notify(events.EventRejectedEvent(self, self.event))
+            events.notify(events.EventRejectedEvent(
+                self, self.event,
+                getattr(self, 'event_delivery_token', None)))
             self.event = None
 
     def set_uid(self):
@@ -893,17 +895,61 @@ class EventListenerPool(ProcessGroupBase):
     def __init__(self, config):
         ProcessGroupBase.__init__(self, config)
         self.event_buffer = []
+        # event -> delivery token, for events that have been handed to a
+        # listener but not acknowledged yet; only used when
+        # config.preserve_pending is true
+        self.in_flight = {}
+        # monotonic counter used to identify each delivery attempt, so a
+        # late rejection from an old delivery can't confirm a newer one
+        self.delivery_serial = -1
         self.serial = -1
         self.last_dispatch = 0
         self.dispatch_throttle = 0 # in seconds: .00195 is an interesting one
         self._subscribe()
 
+    def _preserve_pending(self):
+        return getattr(self.config, 'preserve_pending', False)
+
+    def _pending_count(self):
+        # events accepted but not yet acknowledged: both the ones waiting
+        # in the buffer and the ones currently held by a listener count
+        return len(self.event_buffer) + len(self.in_flight)
+
+    def _new_delivery_token(self):
+        if self.delivery_serial == maxint:
+            self.delivery_serial = -1
+        self.delivery_serial += 1
+        return self.delivery_serial
+
     def handle_rejected(self, event):
         process = event.process
         procs = self.processes.values()
         if process in procs: # this is one of our processes
-            # rebuffer the event
-            self._acceptEvent(event.event, head=True)
+            if self._preserve_pending():
+                # a rejection only frees the slot of the delivery it
+                # belongs to; a late result or a duplicate reap of the old
+                # process must neither confirm the delivery a restarted
+                # process is holding nor queue the event a second time
+                token = getattr(event, 'delivery_token', None)
+                if self.in_flight.get(event.event) != token:
+                    return
+                del self.in_flight[event.event]
+                # the event keeps the slot it already occupied and goes
+                # back among the waiting events in acceptance order
+                self._requeueEvent(event.event)
+            else:
+                # rebuffer the event
+                self._acceptEvent(event.event, head=True)
+
+    def acknowledge_event(self, process, event, token):
+        # called when a result has been collected and the pool's result
+        # handler accepted it; the event's slot is only released now
+        if not self._preserve_pending():
+            return
+        if self.in_flight.get(event) != token:
+            # stale acknowledgement from an old delivery attempt
+            return
+        del self.in_flight[event]
 
     def transition(self):
         processes = self.processes.values()
@@ -932,6 +978,13 @@ class EventListenerPool(ProcessGroupBase):
         self._unsubscribe()
 
     def dispatch(self):
+        if self._preserve_pending():
+            self._dispatchPreservePending()
+        else:
+            self._dispatchLegacy()
+        self.last_dispatch = time.time()
+
+    def _dispatchLegacy(self):
         while self.event_buffer:
             # dispatch the oldest event
             event = self.event_buffer.pop(0)
@@ -941,7 +994,32 @@ class EventListenerPool(ProcessGroupBase):
                 # to process any further events in the buffer
                 self._acceptEvent(event, head=True)
                 break
-        self.last_dispatch = time.time()
+
+    def _dispatchPreservePending(self):
+        # always take the earliest accepted waiting event, whether or not
+        # it has been delivered before
+        index = 0
+        while index < len(self.event_buffer):
+            event = self.event_buffer[index]
+            ok = self._dispatchEvent(event)
+            if not ok:
+                # no listener can take it right now; it stays where it is
+                # (keeping its slot) and nothing behind it can overtake it
+                break
+            self.event_buffer.pop(index)
+            # the event keeps occupying its slot while the listener holds it
+
+    def _requeueEvent(self, event):
+        # put the event back among the waiting events in acceptance order
+        # (its pool_serial was assigned when it was first accepted), so a
+        # redelivered event doesn't jump ahead of events accepted later
+        pool_serial = event.pool_serials[self.config.name]
+        position = len(self.event_buffer)
+        for index, queued in enumerate(self.event_buffer):
+            if pool_serial < queued.pool_serials[self.config.name]:
+                position = index
+                break
+        self.event_buffer.insert(position, event)
 
     def _acceptEvent(self, event, head=False):
         # events are required to be instances
@@ -959,6 +1037,21 @@ class EventListenerPool(ProcessGroupBase):
                 'rebuffering event %s for pool %s (buf size=%d, max=%d)' % (
                 (event.serial, processname, len(self.event_buffer),
                 self.config.buffer_size)))
+
+        if self._preserve_pending():
+            # buffer_size counts every event the pool has accepted but has
+            # not acknowledged yet, events handed to listeners included;
+            # when full, only the newly arriving event is dropped
+            already_pending = (event in self.in_flight or
+                               event in self.event_buffer)
+            if not already_pending:
+                if self._pending_count() >= self.config.buffer_size:
+                    self.config.options.logger.error(
+                        'pool %s event buffer full, dropping incoming '
+                        'event %s' % (processname, event.serial))
+                    return
+                self.event_buffer.append(event)
+            return
 
         if len(self.event_buffer) >= self.config.buffer_size:
             if self.event_buffer:
@@ -999,6 +1092,12 @@ class EventListenerPool(ProcessGroupBase):
 
                 process.listener_state = EventListenerStates.BUSY
                 process.event = event
+                if self._preserve_pending():
+                    # one event can only be held by one listener at a time;
+                    # the token identifies this particular delivery attempt
+                    token = self._new_delivery_token()
+                    process.event_delivery_token = token
+                    self.in_flight[event] = token
                 self.config.options.logger.debug(
                     'event %s sent to listener %s' % (
                     event.serial, processname))

@@ -1540,7 +1540,32 @@ sections do not have.
   The event listener pool's event queue buffer size.  When a listener
   pool's event buffer is overflowed (as can happen when an event
   listener pool cannot keep up with all of the events sent to it), the
-  oldest event in the buffer is discarded.
+  oldest event in the buffer is discarded.  See ``preserve_pending``
+  below for an alternative overflow policy.
+
+``preserve_pending``
+
+  Whether events the pool has accepted but which have not yet been
+  acknowledged should be preserved when the pool is congested.  It
+  defaults to ``false``, which keeps the historical behavior described
+  under ``buffer_size``.
+
+  When set to ``true``, ``buffer_size`` limits the number of events the
+  pool has accepted but not yet acknowledged.  Both events still waiting
+  in the queue and events already handed to a listener count toward the
+  limit, so the pool may hold up to ``buffer_size`` events in total.
+  When that many events are pending, newly arriving events are dropped
+  (and a ``pool <name> event buffer full, dropping incoming event
+  <serial>`` message is written to the supervisord log) rather than
+  displacing an event already in the pool.  An event only frees its
+  slot once a result has been collected and the configured
+  ``result_handler`` has accepted it.  If a listener rejects the event,
+  its result handler fails, or the listener exits before
+  acknowledging, the event is returned to the queue keeping its slot
+  and its original ``serial`` and ``poolserial``, and it will be
+  redelivered to a listener later.  When the same event is sent to more
+  than one listener pool, each pool counts and acknowledges it
+  independently.
 
 ``events``
 
@@ -1571,6 +1596,7 @@ above constraints and additions.
    numprocs=5
    events=PROCESS_STATE
    buffer_size=10
+   preserve_pending=false
    directory=/tmp
    umask=022
    priority=-1

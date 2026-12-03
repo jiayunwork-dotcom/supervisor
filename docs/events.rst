@@ -128,6 +128,25 @@ listener pool's ``buffer_size`` config file option.  If the queue is
 full and supervisor attempts to buffer an event, supervisor will throw
 away the oldest event in the buffer and log an error.
 
+A listener pool may instead be configured with
+``preserve_pending=true`` in its ``[eventlistener:x]`` section.  In
+that mode ``buffer_size`` limits how many events the pool has accepted
+but has not yet acknowledged: events waiting in the queue and events
+already handed to a listener both count, so the pool can hold up to
+``buffer_size`` events in total.  When it is full, a newly arriving
+event is dropped (and supervisor logs ``pool <name> event buffer full,
+dropping incoming event <serial>``) instead of displacing an event
+already accepted by the pool.  An event only releases its slot once a
+result has been collected and the pool's result handler has accepted
+it.  If the listener rejects the event, the result handler fails, or
+the listener exits before acknowledging, the event goes back into the
+queue while keeping the same slot, and it is redelivered later with
+its original ``serial`` and ``poolserial``.  Requeued events keep
+their acceptance order, so an event that has been delivered before is
+still redelivered ahead of events accepted after it.  Each pool
+counts and acknowledges events independently, so an event delivered
+to two pools occupies one slot in each.
+
 Writing an Event Listener
 ~~~~~~~~~~~~~~~~~~~~~~~~~
 

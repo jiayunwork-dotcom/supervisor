@@ -1,6 +1,22 @@
 Unreleased
 ----------
 
+- Added a ``preserve_pending`` option to ``[eventlistener:x]``
+  sections.  It defaults to ``false``, preserving the existing
+  behavior where a rebuffered event can push the oldest queued event
+  out of a full buffer.  When set to ``true``, ``buffer_size`` counts
+  every event the pool has accepted but not yet acknowledged, including
+  events already handed to a listener; a full pool drops newly arriving
+  events (logging ``pool <name> event buffer full, dropping incoming
+  event <serial>``) instead of discarding a queued one.  A slot is only
+  released once a result has been collected and the result handler has
+  accepted it.  Rejected events, failed result handling, and listener
+  exits before acknowledgement return the event to the queue keeping
+  its slot and its original serial and poolserial, with delivery
+  attempts identified so a late result or a duplicate reap from an old
+  listener process can neither confirm a newer delivery nor queue the
+  event a second time.
+
 - Added a new ``requires_running`` option for ``[program:x]`` sections.
   It names a "guard" process (in ``group:name`` form, referring to
   another normal program) that must be in the ``RUNNING`` state before

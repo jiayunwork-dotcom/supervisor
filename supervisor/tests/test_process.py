@@ -1277,6 +1277,7 @@ class SubprocessTests(unittest.TestCase):
         instance.state = ProcessStates.RUNNING
         event = DummyEvent()
         instance.event = event
+        instance.event_delivery_token = 42
         instance.finish(123, 1)
         self.assertEqual(len(L), 2)
         event1, event2 = L
@@ -1285,6 +1286,7 @@ class SubprocessTests(unittest.TestCase):
         self.assertEqual(event2.__class__, events.EventRejectedEvent)
         self.assertEqual(event2.process, instance)
         self.assertEqual(event2.event, event)
+        self.assertEqual(event2.delivery_token, 42)
         self.assertEqual(instance.event, None)
 
     def test_set_uid_no_uid(self):
@@ -2525,6 +2527,332 @@ class EventListenerPoolTests(ProcessGroupBaseTests):
         process1.group = DummyGroup
         pool._acceptEvent(event)
         self.assertRaises(OSError, pool._dispatchEvent, event)
+
+    def _makePreservePool(self, buffer_size=3, numprocs=2):
+        from supervisor.states import EventListenerStates
+        options = DummyOptions()
+        pconfigs = [
+            DummyPConfig(options, 'process%d' % i, 'process%d' % i,
+                         '/bin/process%d' % i)
+            for i in range(numprocs)]
+        gconfig = DummyPGroupConfig(options, pconfigs=pconfigs)
+        gconfig.preserve_pending = True
+        gconfig.buffer_size = buffer_size
+        pool = self._makeOne(gconfig)
+        for process in pool.processes.values():
+            process.listener_state = EventListenerStates.READY
+        return pool, options
+
+    def test_preserve_pending_defaults_to_legacy_behavior(self):
+        pool, options = self._makePreservePool()
+        # the test dummy defaults to false; flip it back explicitly
+        pool.config.preserve_pending = False
+        self.assertEqual(pool.in_flight, {})
+        event = DummyEvent()
+        pool._acceptEvent(event)
+        self.assertEqual(pool.event_buffer, [event])
+        self.assertEqual(pool.in_flight, {})
+
+    def test_preserve_pending_full_buffer_drops_incoming_event(self):
+        # buffer_size counts both queued and in-flight events; when full
+        # only the newly arriving event is dropped and an error is logged
+        pool, options = self._makePreservePool(buffer_size=2)
+        event1, event2, event3 = (DummyEvent('e1'), DummyEvent('e2'),
+                                  DummyEvent('e3'))
+        pool._acceptEvent(event1)
+        pool._acceptEvent(event2)
+        self.assertEqual(pool._pending_count(), 2)
+        pool._acceptEvent(event3)
+        self.assertEqual(pool.event_buffer, [event1, event2])
+        self.assertEqual(pool._pending_count(), 2)
+        self.assertIn(
+            'pool whatever event buffer full, dropping incoming event e3',
+            options.logger.data)
+
+    def test_preserve_pending_in_flight_events_occupy_slots(self):
+        from supervisor.states import EventListenerStates
+        pool, options = self._makePreservePool(buffer_size=2, numprocs=1)
+        event1, event2, event3 = (DummyEvent('e1'), DummyEvent('e2'),
+                                  DummyEvent('e3'))
+        pool._acceptEvent(event1)
+        pool._acceptEvent(event2)
+        pool.dispatch() # event1 goes to process0, occupying its slot
+        process0 = list(pool.processes.values())[0]
+        self.assertEqual(process0.event, event1)
+        self.assertEqual(pool.event_buffer, [event2])
+        self.assertEqual(pool.in_flight,
+                         {event1: process0.event_delivery_token})
+        self.assertEqual(pool._pending_count(), 2)
+        pool._acceptEvent(event3) # no room: queued + in-flight == buffer_size
+        self.assertEqual(pool.event_buffer, [event2])
+        self.assertEqual(pool._pending_count(), 2)
+        self.assertIn(
+            'pool whatever event buffer full, dropping incoming event e3',
+            options.logger.data)
+
+    def test_preserve_pending_acknowledgement_frees_slot(self):
+        pool, options = self._makePreservePool(buffer_size=2)
+        event1, event2 = DummyEvent('e1'), DummyEvent('e2')
+        pool._acceptEvent(event1)
+        pool.dispatch()
+        process0 = list(pool.processes.values())[0]
+        token = process0.event_delivery_token
+        self.assertEqual(pool._pending_count(), 1)
+        # only the matching delivery acknowledgement releases the slot
+        pool.acknowledge_event(process0, event1, token)
+        self.assertEqual(pool.in_flight, {})
+        self.assertEqual(pool._pending_count(), 0)
+        # a stale acknowledgement afterwards changes nothing
+        pool.acknowledge_event(process0, event1, token)
+        self.assertEqual(pool._pending_count(), 0)
+        # room again: a new event is accepted
+        pool._acceptEvent(event2)
+        self.assertEqual(pool.event_buffer, [event2])
+
+    def test_preserve_pending_rejected_event_keeps_slot_and_requeues(self):
+        from supervisor import events
+        pool, options = self._makePreservePool(buffer_size=3, numprocs=1)
+        event1, event2 = DummyEvent('e1'), DummyEvent('e2')
+        pool._acceptEvent(event1)
+        pool._acceptEvent(event2)
+        pool.dispatch() # event1 is now in-flight on process0
+        process0 = list(pool.processes.values())[0]
+        token = process0.event_delivery_token
+        self.assertEqual(pool._pending_count(), 2)
+        events.notify(events.EventRejectedEvent(process0, event1, token))
+        # slot still occupied, event back in the queue, no duplicate entry
+        self.assertEqual(pool._pending_count(), 2)
+        self.assertEqual(pool.in_flight, {})
+        self.assertEqual(pool.event_buffer, [event1, event2])
+        # no overflow/full-buffer error was logged
+        self.assertEqual(
+            [msg for msg in options.logger.data if 'buffer' in msg], [])
+
+    def test_preserve_pending_requeue_preserves_acceptance_order(self):
+        from supervisor import events
+        from supervisor.states import EventListenerStates
+        pool, options = self._makePreservePool(buffer_size=5, numprocs=1)
+        event1, event2, event3 = (DummyEvent('e1'), DummyEvent('e2'),
+                                  DummyEvent('e3'))
+        for event in (event1, event2, event3):
+            pool._acceptEvent(event)
+        pool.dispatch() # e1 in-flight on the only listener
+        process0 = list(pool.processes.values())[0]
+        token = process0.event_delivery_token
+        # e2, e3 remain queued while e1 is being processed
+        self.assertEqual(pool.event_buffer, [event2, event3])
+        events.notify(events.EventRejectedEvent(process0, event1, token))
+        # e1 goes back ahead of the events accepted after it
+        self.assertEqual(pool.event_buffer, [event1, event2, event3])
+        process0.listener_state = EventListenerStates.READY
+        pool.dispatch()
+        # redelivered with the same serial and poolserial
+        envelope = process0.stdin_buffer.decode()
+        header = envelope.split('\n', 1)[0]
+        headers = dict(x.split(':', 1) for x in header.split())
+        self.assertEqual(headers['serial'], 'e1')
+        self.assertEqual(headers['poolserial'],
+                         str(event1.pool_serials['whatever']))
+        self.assertEqual(pool.event_buffer, [event2, event3])
+
+    def test_preserve_pending_redelivery_uses_same_serials(self):
+        from supervisor import events
+        pool, options = self._makePreservePool(buffer_size=3)
+        event1 = DummyEvent('e1')
+        pool._acceptEvent(event1)
+        original_pool_serial = event1.pool_serials['whatever']
+        pool.dispatch()
+        process0 = list(pool.processes.values())[0]
+        first_token = process0.event_delivery_token
+        events.notify(events.EventRejectedEvent(
+            process0, event1, first_token))
+        from supervisor.states import EventListenerStates
+        process0.listener_state = EventListenerStates.READY
+        pool.dispatch()
+        second_token = process0.event_delivery_token
+        # a new delivery attempt, but the event's serials are unchanged
+        self.assertNotEqual(first_token, second_token)
+        self.assertEqual(event1.pool_serials['whatever'],
+                         original_pool_serial)
+        envelope = process0.stdin_buffer.decode()
+        header = envelope.split('\n', 1)[0]
+        headers = dict(x.split(':', 1) for x in header.split())
+        self.assertEqual(headers['serial'], 'e1')
+        self.assertEqual(headers['poolserial'],
+                         str(original_pool_serial))
+
+    def test_preserve_pending_stale_rejection_ignored(self):
+        from supervisor import events
+        from supervisor.states import EventListenerStates
+        pool, options = self._makePreservePool(buffer_size=3, numprocs=1)
+        event1 = DummyEvent('e1')
+        pool._acceptEvent(event1)
+        pool.dispatch()
+        process0 = list(pool.processes.values())[0]
+        old_token = process0.event_delivery_token
+        # the old delivery was returned, the restarted process took it again
+        events.notify(events.EventRejectedEvent(
+            process0, event1, old_token))
+        process0.listener_state = EventListenerStates.READY
+        pool.dispatch()
+        new_token = process0.event_delivery_token
+        self.assertEqual(pool.in_flight, {event1: new_token})
+        # a late result / duplicate reap from the old delivery arrives
+        events.notify(events.EventRejectedEvent(
+            process0, event1, old_token))
+        # the new delivery is untouched and no second queue copy appears
+        self.assertEqual(pool.in_flight, {event1: new_token})
+        self.assertEqual(pool.event_buffer, [])
+        self.assertEqual(pool._pending_count(), 1)
+
+    def test_preserve_pending_duplicate_rejection_queued_once(self):
+        from supervisor import events
+        pool, options = self._makePreservePool(buffer_size=3, numprocs=1)
+        event1, event2 = DummyEvent('e1'), DummyEvent('e2')
+        pool._acceptEvent(event1)
+        pool._acceptEvent(event2)
+        pool.dispatch()
+        process0 = list(pool.processes.values())[0]
+        token = process0.event_delivery_token
+        rejection = events.EventRejectedEvent(process0, event1, token)
+        events.notify(rejection)
+        # replaying the same rejection must not enqueue another copy
+        events.notify(rejection)
+        self.assertEqual(pool.event_buffer, [event1, event2])
+        self.assertEqual(pool._pending_count(), 2)
+
+    def test_preserve_pending_event_exit_before_ack_is_requeued(self):
+        # a listener exiting before acknowledging returns the event while
+        # keeping its slot
+        from supervisor import events
+        pool, options = self._makePreservePool(buffer_size=3, numprocs=1)
+        event1, event2 = DummyEvent('e1'), DummyEvent('e2')
+        pool._acceptEvent(event1)
+        pool._acceptEvent(event2)
+        pool.dispatch()
+        process0 = list(pool.processes.values())[0]
+        token = process0.event_delivery_token
+        # this is what Subprocess.finish() does on an unacknowledged event
+        events.notify(events.EventRejectedEvent(process0, event1, token))
+        self.assertEqual(pool.event_buffer, [event1, event2])
+        self.assertEqual(pool.in_flight, {})
+        self.assertEqual(pool._pending_count(), 2)
+
+    def test_preserve_pending_one_event_one_listener_at_a_time(self):
+        from supervisor.states import EventListenerStates
+        pool, options = self._makePreservePool(buffer_size=3, numprocs=2)
+        event1 = DummyEvent('e1')
+        pool._acceptEvent(event1)
+        pool.dispatch()
+        processes = list(pool.processes.values())
+        holders = [p for p in processes if p.event is event1]
+        self.assertEqual(len(holders), 1)
+        # the other listener stays READY but has nothing to do
+        self.assertEqual(pool.event_buffer, [])
+        self.assertEqual(pool.in_flight,
+                         {event1: holders[0].event_delivery_token})
+
+    def test_preserve_pending_other_listeners_keep_their_events(self):
+        from supervisor import events
+        pool, options = self._makePreservePool(buffer_size=5, numprocs=2)
+        event1, event2 = DummyEvent('e1'), DummyEvent('e2')
+        pool._acceptEvent(event1)
+        pool._acceptEvent(event2)
+        pool.dispatch() # each listener takes one event
+        processes = list(pool.processes.values())
+        p0, p1 = processes
+        # reject the event on p0; p1's delivery is unaffected
+        token0 = p0.event_delivery_token
+        events.notify(events.EventRejectedEvent(p0, event1, token0))
+        self.assertEqual(p1.event, event2)
+        self.assertEqual(pool.in_flight,
+                         {event2: p1.event_delivery_token})
+        self.assertEqual(pool.event_buffer, [event1])
+        self.assertEqual(pool._pending_count(), 2)
+
+    def test_preserve_pending_two_pools_count_and_ack_independently(self):
+        from supervisor import events
+        from supervisor.states import EventListenerStates
+        pool1, options1 = self._makePreservePool(buffer_size=1, numprocs=1)
+        pool2, options2 = self._makePreservePool(buffer_size=1, numprocs=1)
+        pool1.config.name = 'pool1'
+        pool2.config.name = 'pool2'
+        # DummyProcess equality is priority-based, so give the pools
+        # distinct priorities to keep their processes distinguishable
+        for pconfig in pool1.config.process_configs:
+            pconfig.priority = 1
+        for pconfig in pool2.config.process_configs:
+            pconfig.priority = 2
+        event = DummyEvent('shared')
+        pool1._acceptEvent(event)
+        pool2._acceptEvent(event)
+        # each pool gives the event its own poolserial under its own name
+        self.assertEqual(
+            set(event.pool_serials.keys()), {'pool1', 'pool2'})
+        pool1.dispatch()
+        pool2.dispatch()
+        self.assertEqual(pool1._pending_count(), 1)
+        self.assertEqual(pool2._pending_count(), 1)
+        p1 = list(pool1.processes.values())[0]
+        p2 = list(pool2.processes.values())[0]
+        events.notify(events.EventRejectedEvent(
+            p1, event, p1.event_delivery_token))
+        # pool1 requeued, pool2 still holds its own delivery
+        self.assertEqual(pool1.event_buffer, [event])
+        self.assertEqual(pool1.in_flight, {})
+        self.assertEqual(pool2.in_flight, {event: p2.event_delivery_token})
+        self.assertEqual(pool2.event_buffer, [])
+        # rejecting in pool1 never made room in pool2's full buffer
+        event_new = DummyEvent('new')
+        pool2._acceptEvent(event_new)
+        self.assertEqual(pool2.event_buffer, [])
+        self.assertIn(
+            'pool pool2 event buffer full, dropping incoming event new',
+            options2.logger.data)
+
+    def test_preserve_pending_dispatch_takes_earliest_accepted(self):
+        from supervisor import events
+        from supervisor.states import EventListenerStates
+        pool, options = self._makePreservePool(buffer_size=5, numprocs=1)
+        event1, event2, event3 = (DummyEvent('e1'), DummyEvent('e2'),
+                                  DummyEvent('e3'))
+        for event in (event1, event2, event3):
+            pool._acceptEvent(event)
+        pool.dispatch() # e1 delivered
+        process0 = list(pool.processes.values())[0]
+        token = process0.event_delivery_token
+        events.notify(events.EventRejectedEvent(process0, event1, token))
+        # e1 is requeued first; even though it was delivered before, the
+        # next dispatch picks it as the earliest accepted waiting event
+        process0.listener_state = EventListenerStates.READY
+        pool.dispatch()
+        self.assertEqual(process0.event, event1)
+        self.assertEqual(pool.event_buffer, [event2, event3])
+
+    def test_preserve_pending_no_ready_listener_keeps_buffer_and_slot(self):
+        from supervisor.states import EventListenerStates
+        pool, options = self._makePreservePool(buffer_size=3, numprocs=1)
+        process0 = list(pool.processes.values())[0]
+        process0.listener_state = EventListenerStates.BUSY
+        event1 = DummyEvent('e1')
+        pool._acceptEvent(event1)
+        pool.dispatch()
+        self.assertEqual(pool.event_buffer, [event1])
+        self.assertEqual(pool.in_flight, {})
+        self.assertEqual(pool._pending_count(), 1)
+
+    def test_preserve_pending_rejected_event_from_other_pool_ignored(self):
+        pool, options = self._makePreservePool(buffer_size=3)
+        foreign_options = DummyOptions()
+        foreign_pconfig = DummyPConfig(foreign_options, 'stranger',
+                                       'stranger', '/bin/stranger')
+        foreign_process = DummyProcess(foreign_pconfig)
+        event = DummyEvent('e1')
+        pool._acceptEvent(event)
+        from supervisor import events
+        events.notify(events.EventRejectedEvent(foreign_process, event, 0))
+        self.assertEqual(pool.event_buffer, [event])
+        self.assertEqual(pool.in_flight, {})
 
 class test_new_serial(unittest.TestCase):
     def _callFUT(self, inst):

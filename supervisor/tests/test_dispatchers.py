@@ -1112,6 +1112,68 @@ class PEventListenerDispatcherTests(unittest.TestCase):
                          'no longer receive events, this usually indicates '
                          'the process violated the eventlistener protocol')
 
+    def test_handle_result_accepted_acknowledges_pool_delivery(self):
+        from supervisor.events import subscribe
+        options = DummyOptions()
+        config = DummyPConfig(options, 'process1', '/bin/process1')
+        process = DummyProcess(config)
+        L = []
+        def doit(event):
+            L.append(event)
+        from supervisor import events
+        subscribe(events.EventRejectedEvent, doit)
+        from supervisor.dispatchers import EventListenerStates
+        dispatcher = self._makeOne(process)
+        event = DummyEvent()
+        process.event = event
+        process.event_delivery_token = 7
+        process.listener_state = EventListenerStates.BUSY
+        acknowledged = []
+        class Dummy:
+            pass
+        process.group = Dummy()
+        process.group.config = Dummy()
+        process.group.config.result_handler = lambda event, result: None
+        def acknowledge(proc, evt, token):
+            acknowledged.append((proc, evt, token))
+        process.group.acknowledge_event = acknowledge
+        dispatcher.handle_result('foo')
+        # the pool is told to release the slot only after the result
+        # handler accepted the result
+        self.assertEqual(acknowledged, [(process, event, 7)])
+        self.assertEqual(len(L), 0)
+
+    def test_handle_result_rejected_does_not_acknowledge_pool(self):
+        from supervisor.events import subscribe
+        options = DummyOptions()
+        config = DummyPConfig(options, 'process1', '/bin/process1')
+        process = DummyProcess(config)
+        L = []
+        def doit(event):
+            L.append(event)
+        from supervisor import events
+        subscribe(events.EventRejectedEvent, doit)
+        from supervisor.dispatchers import EventListenerStates, RejectEvent
+        dispatcher = self._makeOne(process)
+        event = DummyEvent()
+        process.event = event
+        process.event_delivery_token = 7
+        process.listener_state = EventListenerStates.BUSY
+        class Dummy:
+            pass
+        process.group = Dummy()
+        process.group.config = Dummy()
+        def rejected(event, result):
+            raise RejectEvent(result)
+        process.group.config.result_handler = rejected
+        def acknowledge(proc, evt, token):
+            self.fail('slot must not be released on rejection')
+        process.group.acknowledge_event = acknowledge
+        dispatcher.handle_result('foo')
+        self.assertEqual(len(L), 1)
+        # the rejection carries the delivery token of this attempt
+        self.assertEqual(L[0].delivery_token, 7)
+
     def test_handle_error(self):
         options = DummyOptions()
         config = DummyPConfig(options, 'test', '/test')

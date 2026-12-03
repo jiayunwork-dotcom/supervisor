@@ -98,6 +98,27 @@ class EndToEndTests(BaseTestCase):
             supervisord.expect_exact('OKREADY', timeout=60)
             supervisord.expect_exact('BUSY -> ACKNOWLEDGED', timeout=30)
 
+    def test_preserve_pending_redelivers_event_after_listener_exit(self):
+        """With preserve_pending=true, a listener that exits before
+        acknowledging an event causes the same event (same serial and
+        poolserial) to be redelivered to the restarted listener, instead
+        of being discarded or queued a second time."""
+        statefile = '/tmp/preserve-pending.state'
+        if os.path.exists(statefile):
+            os.remove(statefile)
+        filename = resource_filename(
+            __package__, 'fixtures/preserve-pending.conf')
+        args = ['-m', 'supervisor.supervisord', '-c', filename]
+        supervisord = pexpect.spawn(sys.executable, args, encoding='utf-8')
+        self.addCleanup(supervisord.kill, signal.SIGINT)
+        # the first generation exits without a RESULT
+        supervisord.expect_exact('first generation dropping serial ',
+                                 timeout=60)
+        # the restarted listener handles that same event
+        supervisord.expect_exact('handled serial ', timeout=60)
+        # and keeps handling later tick events
+        supervisord.expect_exact('handled serial ', timeout=60)
+
     def test_issue_664(self):
         """When a subprocess name has Unicode characters, 'supervisord'
         should not send incomplete XML-RPC responses and 'supervisorctl

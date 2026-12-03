@@ -420,6 +420,8 @@ class DummyProcess(object):
         self.pipes = {}
         self.rpipes = {}
         self.dispatchers = {}
+        self.event = None
+        self.event_delivery_token = None
         self.finished = None
         self.logs_reopened = False
         self.execv_arg_exception = None
@@ -1024,6 +1026,7 @@ class DummyPGroupConfig:
         self.after_setuid_called = False
         self.pool_events = []
         self.buffer_size = 10
+        self.preserve_pending = False
 
     def after_setuid(self):
         self.after_setuid_called = True
@@ -1065,6 +1068,9 @@ class DummyProcessGroup(object):
 
     def get_dispatchers(self):
         return self.dispatchers
+
+    def acknowledge_event(self, process, event, token):
+        self.acknowledged = (process, event, token)
 
     def __lt__(self, other):
         return self.config.priority < other.config.priority

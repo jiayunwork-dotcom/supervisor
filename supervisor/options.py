@@ -739,6 +739,9 @@ class ServerOptions(Options):
                 raise ValueError('[%s] section sets invalid buffer_size (%d)' %
                     (section, buffer_size))
 
+            preserve_pending = boolean(
+                get(section, 'preserve_pending', 'false'))
+
             result_handler = get(section, 'result_handler',
                                        'supervisor.dispatchers:default_handler')
             try:
@@ -775,7 +778,7 @@ class ServerOptions(Options):
             groups.append(
                 EventListenerPoolConfig(self, pool_name, priority, processes,
                                         buffer_size, pool_events,
-                                        result_handler)
+                                        result_handler, preserve_pending)
                 )
 
         # process fastcgi homogeneous groups
@@ -2050,7 +2053,7 @@ class ProcessGroupConfig(Config):
 
 class EventListenerPoolConfig(Config):
     def __init__(self, options, name, priority, process_configs, buffer_size,
-                 pool_events, result_handler):
+                 pool_events, result_handler, preserve_pending=False):
         self.options = options
         self.name = name
         self.priority = priority
@@ -2058,6 +2061,7 @@ class EventListenerPoolConfig(Config):
         self.buffer_size = buffer_size
         self.pool_events = pool_events
         self.result_handler = result_handler
+        self.preserve_pending = preserve_pending
 
     def __eq__(self, other):
         if not isinstance(other, EventListenerPoolConfig):
@@ -2068,7 +2072,8 @@ class EventListenerPoolConfig(Config):
             (self.process_configs == other.process_configs) and
             (self.buffer_size == other.buffer_size) and
             (self.pool_events == other.pool_events) and
-            (self.result_handler == other.result_handler)):
+            (self.result_handler == other.result_handler) and
+            (self.preserve_pending == other.preserve_pending)):
             return True
 
         return False

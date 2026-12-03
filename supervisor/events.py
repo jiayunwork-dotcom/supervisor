@@ -103,9 +103,13 @@ class SupervisorStoppingEvent(SupervisorStateChangeEvent):
     pass
 
 class EventRejectedEvent: # purposely does not subclass Event
-    def __init__(self, process, event):
+    def __init__(self, process, event, delivery_token=None):
         self.process = process
         self.event = event
+        # identifies the delivery attempt being rejected, so a pool in
+        # preserve_pending mode can ignore late rejections of a superseded
+        # delivery; None for pools using the legacy behavior
+        self.delivery_token = delivery_token
 
 class ProcessStateEvent(Event):
     """ Abstract class, never raised directly """
