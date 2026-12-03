@@ -815,6 +815,45 @@ where specified.
       In Supervisor versions prior to 4.0, the default was ``0,2``.  In
       Supervisor 4.0, the default was changed to ``0``.
 
+``requires_running``
+
+  Names a "guard" process that must be in the ``RUNNING`` state before
+  this program's process is allowed to have a child process.  The value
+  must be given in the form ``group:name`` and must refer to a process
+  defined by another ``[program:x]`` section (the "normal" process
+  type).  A process may not name itself as its guard, and the named
+  guard process may not itself set ``requires_running`` (guards cannot
+  be chained).  :program:`supervisord` will refuse to read the
+  configuration if any of these rules is violated.
+
+  While the guard process is not ``RUNNING``, this process waits:
+  ``autostart``, ``autorestart``, and start retries are all deferred,
+  and waiting does not consume ``startretries``.  If the guard process
+  leaves the ``RUNNING`` state, :program:`supervisord` stops this
+  process using the normal stop flow (as if a stop had been requested).
+  When the guard is ``RUNNING`` again and the interrupted child process
+  has been reaped, :program:`supervisord` performs one compensating
+  start of this process, even if ``autorestart`` is ``false``;
+  afterwards the usual restart and retry policy applies.
+
+  Requesting a start of this process via the RPC interface
+  (:meth:`supervisor.startProcess`) while the guard is unavailable
+  fails immediately with a ``FAILED`` fault (``guard unavailable``)
+  instead of being queued.  Requesting a stop
+  (:meth:`supervisor.stopProcess`) cancels any pending guard-driven
+  start and succeeds even if no child process exists; the process must
+  then be started manually.  :meth:`supervisor.getProcessInfo` reports
+  the guard state of such a process in the ``guard_status`` key:
+  ``ready`` (guard is ``RUNNING``), ``blocked`` (guard is not
+  ``RUNNING``), or ``draining`` (a child stopped because of a guard
+  outage has not been reaped yet).
+
+  *Default*: None
+
+  *Required*:  No.
+
+  *Introduced*: 4.3.0
+
 ``stopsignal``
 
   The signal used to kill the program when a stop is requested.  This can be
@@ -1174,6 +1213,37 @@ where specified.
    stderr_events_enabled=false
    environment=A="1",B="2"
    serverurl=AUTO
+
+The following example shows two programs where one acts as the guard
+of the other.  The ``sender`` program is only allowed to run while the
+``guard`` program is ``RUNNING``.  When ``guard`` is not ``RUNNING``
+(yet), ``sender`` waits to be started; if ``guard`` leaves the
+``RUNNING`` state, ``sender`` is stopped and started again once
+``guard`` is back.
+
+.. code-block:: ini
+
+   [program:guard]
+   command=/usr/local/bin/privacy-guard
+   autorestart=true
+
+   [program:sender]
+   command=/usr/local/bin/outbound-sender
+   requires_running=guard:guard
+   autorestart=false
+
+With this configuration:
+
+* ``sender`` is not started (by ``autostart``, ``autorestart``, or
+  retries) until ``guard`` has entered the ``RUNNING`` state.
+* If ``guard`` exits or is stopped, ``sender`` is stopped too.  When
+  ``guard`` is ``RUNNING`` again and the old ``sender`` child has been
+  reaped, ``sender`` receives one compensating start even though its
+  ``autorestart`` is ``false``.
+* ``supervisor.startProcess('sender')`` fails with a ``FAILED`` fault
+  (``guard unavailable``) while ``guard`` is not ``RUNNING``.
+* ``supervisor.getProcessInfo('sender')`` includes a ``guard_status``
+  key (``ready``, ``blocked``, or ``draining``).
 
 ``[include]`` Section Settings
 ------------------------------

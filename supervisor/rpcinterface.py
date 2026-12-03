@@ -281,6 +281,13 @@ class SupervisorNamespaceRPCInterface:
         @param boolean wait Wait for process to be fully started
         @return boolean result     Always true unless error
 
+        If the process names a guard process via ``requires_running``
+        and the guard is not ``RUNNING`` (or a previous child stopped
+        because of a guard outage has not been reaped yet), the start
+        is refused with a ``FAILED`` fault (``guard unavailable``)
+        instead of being queued.  If a started process is interrupted
+        by its guard going offline before it reaches ``RUNNING``, a
+        waiting caller receives the same fault.
         """
         self._update('startProcess')
         group, process = self._getGroupAndProcess(name)
@@ -304,6 +311,15 @@ class SupervisorNamespaceRPCInterface:
             raise RPCError(Faults.FAILED,
                            "%s is in an unknown process state" % name)
 
+        guarded = bool(getattr(process.config, 'requires_running', None))
+        if guarded and not self.supervisord.guard_available(process):
+            # the guard process is not RUNNING, or a previous child
+            # stopped because of a guard outage has not been reaped
+            # yet.  the start is refused, not queued.
+            raise RPCError(Faults.FAILED, 'guard unavailable')
+
+        guard_interruptions = getattr(process, 'guard_interruptions', 0)
+
         process.spawn()
 
         # We call reap() in order to more quickly obtain the side effects of
@@ -324,6 +340,11 @@ class SupervisorNamespaceRPCInterface:
         # STARTING->RUNNING if the process has a startsecs==0.
         process.transition()
 
+        if guarded:
+            # if the guard process left RUNNING while the spawn above was
+            # in flight, initiate the stop flow before this call returns
+            self.supervisord.enforce_guard(process)
+
         if wait and process.get_state() != ProcessStates.RUNNING:
             # by default, this branch will almost always be hit for processes
             # with default startsecs configurations, because the default number
@@ -333,6 +354,14 @@ class SupervisorNamespaceRPCInterface:
             # RUNNING until it has stayed up > startsecs.
 
             def onwait():
+                if getattr(process, 'guard_interruptions',
+                           0) != guard_interruptions:
+                    # the start accepted above was interrupted by the
+                    # guard going offline before this child reached
+                    # RUNNING; a later instance's success does not
+                    # count for this call
+                    raise RPCError(Faults.FAILED, 'guard unavailable')
+
                 if process.spawnerr:
                     raise RPCError(Faults.SPAWN_ERROR, name)
 
@@ -399,6 +428,12 @@ class SupervisorNamespaceRPCInterface:
         @param string name  The name of the process to stop (or 'group:name')
         @param boolean wait        Wait for the process to be fully stopped
         @return boolean result     Always return True unless error
+
+        If the process names a guard process via ``requires_running``,
+        stopping also cancels any pending guard-driven start and any
+        compensating start owed for a guard interruption, and the call
+        returns True even if no child process exists.  The process must
+        be started manually afterwards.
         """
         self._update('stopProcess')
 
@@ -408,7 +443,19 @@ class SupervisorNamespaceRPCInterface:
             group_name, process_name = split_namespec(name)
             return self.stopProcessGroup(group_name, wait)
 
+        guarded = bool(getattr(process.config, 'requires_running', None))
+        if guarded:
+            # cancel any pending guard-driven start and any compensating
+            # start owed for a guard interruption; the process must be
+            # started manually from here on
+            process.guard_owed_start = False
+            process.administrative_stop = True
+
         if process.get_state() not in RUNNING_STATES:
+            if guarded:
+                # no child process exists, but any pending start was
+                # cancelled above
+                return True
             raise RPCError(Faults.NOT_RUNNING, name)
 
         msg = process.stop()
@@ -641,6 +688,10 @@ class SupervisorNamespaceRPCInterface:
 
         @param string name The name of the process (or 'group:name')
         @return struct result     A structure containing data about the process
+
+        If the process names a guard process via ``requires_running``,
+        the struct contains an additional ``guard_status`` key with one
+        of the values ``ready``, ``blocked``, or ``draining``.
         """
         self._update('getProcessInfo')
 
@@ -677,6 +728,9 @@ class SupervisorNamespaceRPCInterface:
             'stderr_logfile':stderr_logfile,
             'pid':process.pid,
             }
+
+        if getattr(process.config, 'requires_running', None):
+            info['guard_status'] = self.supervisord.guard_status(process)
 
         description = self._interpretProcessInfo(info)
         info['description'] = description

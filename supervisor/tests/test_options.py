@@ -2453,6 +2453,238 @@ class ServerOptionsTests(unittest.TestCase):
         self.assertEqual(gconfig.priority, 1)
         self.assertEqual(len(gconfig.process_configs), 2)
 
+    def test_requires_running_parsed_for_normal_program(self):
+        text = lstrip("""\
+        [program:guard]
+        command = /bin/guard
+
+        [program:sender]
+        command = /bin/sender
+        requires_running = guard:guard
+        """)
+        from supervisor.options import UnhosedConfigParser
+        config = UnhosedConfigParser()
+        config.read_string(text)
+        instance = self._makeOne()
+        gconfigs = instance.process_groups_from_parser(config)
+        self.assertEqual(len(gconfigs), 2)
+        by_name = dict((g.name, g) for g in gconfigs)
+        guard = by_name['guard'].process_configs[0]
+        sender = by_name['sender'].process_configs[0]
+        self.assertEqual(guard.requires_running, None)
+        self.assertEqual(sender.requires_running, 'guard:guard')
+
+    def test_requires_running_defaults_to_none(self):
+        text = lstrip("""\
+        [program:foo]
+        command = /bin/foo
+        """)
+        from supervisor.options import UnhosedConfigParser
+        config = UnhosedConfigParser()
+        config.read_string(text)
+        instance = self._makeOne()
+        gconfigs = instance.process_groups_from_parser(config)
+        pconfig = gconfigs[0].process_configs[0]
+        self.assertEqual(pconfig.requires_running, None)
+
+    def test_requires_running_bare_group_name_means_same_process_name(self):
+        text = lstrip("""\
+        [program:guard]
+        command = /bin/guard
+
+        [program:sender]
+        command = /bin/sender
+        requires_running = guard
+        """)
+        from supervisor.options import UnhosedConfigParser
+        config = UnhosedConfigParser()
+        config.read_string(text)
+        instance = self._makeOne()
+        gconfigs = instance.process_groups_from_parser(config)
+        self.assertEqual(len(gconfigs), 2)
+
+    def test_requires_running_unknown_guard_process(self):
+        text = lstrip("""\
+        [program:sender]
+        command = /bin/sender
+        requires_running = guard:guard
+        """)
+        from supervisor.options import UnhosedConfigParser
+        config = UnhosedConfigParser()
+        config.read_string(text)
+        instance = self._makeOne()
+        try:
+            instance.process_groups_from_parser(config)
+            self.fail('nothing raised')
+        except ValueError as exc:
+            self.assertTrue('requires_running' in exc.args[0])
+            self.assertTrue('guard:guard' in exc.args[0])
+
+    def test_requires_running_unknown_guard_group(self):
+        text = lstrip("""\
+        [program:guard]
+        command = /bin/guard
+
+        [program:sender]
+        command = /bin/sender
+        requires_running = othergroup:guard
+        """)
+        from supervisor.options import UnhosedConfigParser
+        config = UnhosedConfigParser()
+        config.read_string(text)
+        instance = self._makeOne()
+        self.assertRaises(ValueError, instance.process_groups_from_parser,
+                          config)
+
+    def test_requires_running_self_is_rejected(self):
+        text = lstrip("""\
+        [program:foo]
+        command = /bin/foo
+        requires_running = foo:foo
+        """)
+        from supervisor.options import UnhosedConfigParser
+        config = UnhosedConfigParser()
+        config.read_string(text)
+        instance = self._makeOne()
+        try:
+            instance.process_groups_from_parser(config)
+            self.fail('nothing raised')
+        except ValueError as exc:
+            self.assertTrue('own guard' in exc.args[0])
+
+    def test_requires_running_bare_self_is_rejected(self):
+        text = lstrip("""\
+        [program:foo]
+        command = /bin/foo
+        requires_running = foo
+        """)
+        from supervisor.options import UnhosedConfigParser
+        config = UnhosedConfigParser()
+        config.read_string(text)
+        instance = self._makeOne()
+        self.assertRaises(ValueError, instance.process_groups_from_parser,
+                          config)
+
+    def test_requires_running_guard_may_not_be_guarded_itself(self):
+        text = lstrip("""\
+        [program:root]
+        command = /bin/root
+
+        [program:middle]
+        command = /bin/middle
+        requires_running = root:root
+
+        [program:leaf]
+        command = /bin/leaf
+        requires_running = middle:middle
+        """)
+        from supervisor.options import UnhosedConfigParser
+        config = UnhosedConfigParser()
+        config.read_string(text)
+        instance = self._makeOne()
+        try:
+            instance.process_groups_from_parser(config)
+            self.fail('nothing raised')
+        except ValueError as exc:
+            self.assertTrue('itself sets requires_running' in exc.args[0])
+
+    def test_requires_running_fcgi_program_guard_is_rejected(self):
+        text = lstrip("""\
+        [fcgi-program:guard]
+        command = /bin/guard
+        socket = tcp://localhost:9002
+
+        [program:sender]
+        command = /bin/sender
+        requires_running = guard:guard
+        """)
+        from supervisor.options import UnhosedConfigParser
+        config = UnhosedConfigParser()
+        config.read_string(text)
+        instance = self._makeOne()
+        try:
+            instance.process_groups_from_parser(config)
+            self.fail('nothing raised')
+        except ValueError as exc:
+            self.assertTrue('no normal process' in exc.args[0])
+
+    def test_requires_running_eventlistener_guard_is_rejected(self):
+        text = lstrip("""\
+        [eventlistener:guard]
+        events = PROCESS_STATE
+        command = /bin/guard
+
+        [program:sender]
+        command = /bin/sender
+        requires_running = guard:guard
+        """)
+        from supervisor.options import UnhosedConfigParser
+        config = UnhosedConfigParser()
+        config.read_string(text)
+        instance = self._makeOne()
+        try:
+            instance.process_groups_from_parser(config)
+            self.fail('nothing raised')
+        except ValueError as exc:
+            self.assertTrue('no normal process' in exc.args[0])
+
+    def test_requires_running_wildcard_is_rejected(self):
+        text = lstrip("""\
+        [program:guard]
+        command = /bin/guard
+
+        [program:sender]
+        command = /bin/sender
+        requires_running = guard:*
+        """)
+        from supervisor.options import UnhosedConfigParser
+        config = UnhosedConfigParser()
+        config.read_string(text)
+        instance = self._makeOne()
+        try:
+            instance.process_groups_from_parser(config)
+            self.fail('nothing raised')
+        except ValueError as exc:
+            self.assertTrue('group:name' in exc.args[0])
+
+    def test_requires_running_guard_in_heterogeneous_group(self):
+        text = lstrip("""\
+        [program:guard]
+        command = /bin/guard
+
+        [program:sender]
+        command = /bin/sender
+        requires_running = bundle:guard
+
+        [group:bundle]
+        programs = guard, sender
+        """)
+        from supervisor.options import UnhosedConfigParser
+        config = UnhosedConfigParser()
+        config.read_string(text)
+        instance = self._makeOne()
+        gconfigs = instance.process_groups_from_parser(config)
+        self.assertEqual(len(gconfigs), 1)
+        self.assertEqual(gconfigs[0].name, 'bundle')
+        pconfigs = dict((p.name, p) for p in gconfigs[0].process_configs)
+        self.assertEqual(pconfigs['sender'].requires_running, 'bundle:guard')
+
+    def test_requires_running_not_supported_for_fcgi_program(self):
+        # the option is only honored on normal [program:x] sections
+        text = lstrip("""\
+        [fcgi-program:foo]
+        command = /bin/foo
+        socket = tcp://localhost:9002
+        requires_running = foo:foo
+        """)
+        from supervisor.options import UnhosedConfigParser
+        config = UnhosedConfigParser()
+        config.read_string(text)
+        instance = self._makeOne()
+        gconfigs = instance.process_groups_from_parser(config)
+        pconfig = gconfigs[0].process_configs[0]
+        self.assertEqual(pconfig.requires_running, None)
+
     def test_event_listener_pools_from_parser(self):
         text = lstrip("""\
         [eventlistener:dog]

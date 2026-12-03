@@ -834,3 +834,257 @@ class SupervisordTests(unittest.TestCase):
         self.assertEqual(supervisord.ticks[3600], 3600)
         self.assertEqual(len(L), 6)
         self.assertEqual(L[-1].__class__, events.Tick3600Event)
+
+    def _makeGuardedSupervisord(self, options,
+                                guard_state=ProcessStates.RUNNING,
+                                out_state=ProcessStates.RUNNING,
+                                **out_pconfig_kw):
+        supervisord = self._makeOne(options)
+        guard_pconfig = DummyPConfig(options, 'guard', '/bin/guard')
+        guard_gconfig = DummyPGroupConfig(options, 'guard',
+                                          pconfigs=[guard_pconfig])
+        guard_group = DummyProcessGroup(guard_gconfig)
+        guard_proc = DummyProcess(guard_pconfig, state=guard_state)
+        guard_group.processes = {'guard': guard_proc}
+        out_pconfig = DummyPConfig(options, 'out', '/bin/out',
+                                   requires_running='guard:guard',
+                                   **out_pconfig_kw)
+        out_gconfig = DummyPGroupConfig(options, 'out',
+                                        pconfigs=[out_pconfig])
+        out_group = DummyProcessGroup(out_gconfig)
+        out_proc = DummyProcess(out_pconfig, state=out_state)
+        out_group.processes = {'out': out_proc}
+        supervisord.process_groups = {'guard': guard_group,
+                                      'out': out_group}
+        return supervisord, guard_proc, out_proc
+
+    def test_guard_process_resolution(self):
+        options = DummyOptions()
+        supervisord, guard_proc, out_proc = self._makeGuardedSupervisord(
+            options)
+        self.assertEqual(supervisord.guard_process(out_proc), guard_proc)
+        self.assertEqual(supervisord.guard_process(guard_proc), None)
+        # a guard that cannot be found resolves to None and is not ready
+        del supervisord.process_groups['guard']
+        self.assertEqual(supervisord.guard_process(out_proc), None)
+        self.assertFalse(supervisord.guard_ready(out_proc))
+
+    def test_guard_ready_depends_on_guard_state(self):
+        options = DummyOptions()
+        supervisord, guard_proc, out_proc = self._makeGuardedSupervisord(
+            options, guard_state=ProcessStates.RUNNING)
+        self.assertTrue(supervisord.guard_ready(out_proc))
+        for state in (ProcessStates.STARTING, ProcessStates.STOPPING,
+                      ProcessStates.STOPPED, ProcessStates.EXITED,
+                      ProcessStates.BACKOFF, ProcessStates.FATAL):
+            guard_proc.state = state
+            self.assertFalse(supervisord.guard_ready(out_proc))
+
+    def test_guard_status(self):
+        options = DummyOptions()
+        supervisord, guard_proc, out_proc = self._makeGuardedSupervisord(
+            options)
+        self.assertEqual(supervisord.guard_status(out_proc), 'ready')
+        guard_proc.state = ProcessStates.EXITED
+        self.assertEqual(supervisord.guard_status(out_proc), 'blocked')
+        # draining wins over guard readiness
+        out_proc.guarded_stop = True
+        guard_proc.state = ProcessStates.RUNNING
+        self.assertEqual(supervisord.guard_status(out_proc), 'draining')
+
+    def test_guard_available(self):
+        options = DummyOptions()
+        supervisord, guard_proc, out_proc = self._makeGuardedSupervisord(
+            options)
+        self.assertTrue(supervisord.guard_available(out_proc))
+        out_proc.guarded_stop = True
+        self.assertFalse(supervisord.guard_available(out_proc))
+        out_proc.guarded_stop = False
+        guard_proc.state = ProcessStates.STOPPED
+        self.assertFalse(supervisord.guard_available(out_proc))
+
+    def test_update_guard_checkers_wires_only_guarded_processes(self):
+        options = DummyOptions()
+        supervisord, guard_proc, out_proc = self._makeGuardedSupervisord(
+            options)
+        supervisord._update_guard_checkers()
+        self.assertTrue(guard_proc.guard_checker is None)
+        self.assertTrue(out_proc.guard_checker is not None)
+        self.assertTrue(out_proc.guard_checker())
+        guard_proc.state = ProcessStates.EXITED
+        self.assertFalse(out_proc.guard_checker())
+
+    def test_enforce_guards_stops_guarded_process_when_guard_not_running(self):
+        options = DummyOptions()
+        supervisord, guard_proc, out_proc = self._makeGuardedSupervisord(
+            options,
+            guard_state=ProcessStates.EXITED,
+            out_state=ProcessStates.RUNNING)
+        supervisord.enforce_guards()
+        self.assertTrue(out_proc.stop_called)
+        self.assertTrue(out_proc.guarded_stop)
+        self.assertTrue(out_proc.guard_owed_start)
+        self.assertEqual(out_proc.guard_interruptions, 1)
+        self.assertFalse(guard_proc.stop_called)
+
+    def test_enforce_guards_stops_starting_guarded_process(self):
+        options = DummyOptions()
+        supervisord, guard_proc, out_proc = self._makeGuardedSupervisord(
+            options,
+            guard_state=ProcessStates.BACKOFF,
+            out_state=ProcessStates.STARTING)
+        supervisord.enforce_guards()
+        self.assertTrue(out_proc.stop_called)
+        self.assertTrue(out_proc.guarded_stop)
+
+    def test_enforce_guards_does_not_stop_twice(self):
+        options = DummyOptions()
+        supervisord, guard_proc, out_proc = self._makeGuardedSupervisord(
+            options,
+            guard_state=ProcessStates.EXITED,
+            out_state=ProcessStates.RUNNING)
+        supervisord.enforce_guards()
+        self.assertEqual(out_proc.guard_interruptions, 1)
+        # the child is still being stopped (not yet reaped): the stop
+        # flow must not be initiated again
+        out_proc.state = ProcessStates.STOPPING
+        out_proc.stop_called = False
+        supervisord.enforce_guards()
+        self.assertFalse(out_proc.stop_called)
+        self.assertEqual(out_proc.guard_interruptions, 1)
+
+    def test_enforce_guards_leaves_processes_alone_when_guard_running(self):
+        options = DummyOptions()
+        supervisord, guard_proc, out_proc = self._makeGuardedSupervisord(
+            options,
+            guard_state=ProcessStates.RUNNING,
+            out_state=ProcessStates.RUNNING)
+        supervisord.enforce_guards()
+        self.assertFalse(out_proc.stop_called)
+        self.assertFalse(out_proc.guarded_stop)
+        self.assertFalse(out_proc.guard_owed_start)
+        self.assertEqual(out_proc.guard_interruptions, 0)
+
+    def test_enforce_guards_ignores_stopped_guarded_process(self):
+        options = DummyOptions()
+        supervisord, guard_proc, out_proc = self._makeGuardedSupervisord(
+            options,
+            guard_state=ProcessStates.EXITED,
+            out_state=ProcessStates.STOPPED)
+        supervisord.enforce_guards()
+        self.assertFalse(out_proc.stop_called)
+        self.assertFalse(out_proc.guard_owed_start)
+
+    def test_enforce_guards_stops_guarded_process_when_guard_missing(self):
+        options = DummyOptions()
+        supervisord, guard_proc, out_proc = self._makeGuardedSupervisord(
+            options,
+            guard_state=ProcessStates.RUNNING,
+            out_state=ProcessStates.RUNNING)
+        del supervisord.process_groups['guard']
+        supervisord.enforce_guards()
+        self.assertTrue(out_proc.stop_called)
+
+    def test_enforce_guards_compensating_start_after_interruption(self):
+        options = DummyOptions()
+        supervisord, guard_proc, out_proc = self._makeGuardedSupervisord(
+            options,
+            guard_state=ProcessStates.RUNNING,
+            out_state=ProcessStates.RUNNING,
+            autorestart=False)
+        # the guard goes offline: the guarded process is stopped
+        guard_proc.state = ProcessStates.EXITED
+        supervisord.enforce_guards()
+        self.assertTrue(out_proc.stop_called)
+        self.assertTrue(out_proc.guarded_stop)
+        self.assertTrue(out_proc.guard_owed_start)
+        # the stopped child is reaped while the guard is still offline:
+        # no compensating start yet
+        out_proc.finish(out_proc.pid, 0)
+        self.assertFalse(out_proc.guarded_stop)
+        supervisord.enforce_guards()
+        self.assertFalse(out_proc.spawned)
+        # the guard is ready again and the old child was reaped: one
+        # compensating start is performed even though autorestart=False
+        guard_proc.state = ProcessStates.RUNNING
+        supervisord.enforce_guards()
+        self.assertTrue(out_proc.spawned)
+        self.assertFalse(out_proc.guard_owed_start)
+        # the compensating start happens only once
+        out_proc.spawned = False
+        supervisord.enforce_guards()
+        self.assertFalse(out_proc.spawned)
+
+    def test_enforce_guards_no_compensating_start_while_draining(self):
+        options = DummyOptions()
+        supervisord, guard_proc, out_proc = self._makeGuardedSupervisord(
+            options,
+            guard_state=ProcessStates.RUNNING,
+            out_state=ProcessStates.STOPPING)
+        out_proc.guarded_stop = True
+        out_proc.guard_owed_start = True
+        supervisord.enforce_guards()
+        self.assertFalse(out_proc.spawned)
+        self.assertTrue(out_proc.guard_owed_start)
+
+    def test_enforce_guards_no_compensating_start_when_not_owed(self):
+        options = DummyOptions()
+        supervisord, guard_proc, out_proc = self._makeGuardedSupervisord(
+            options,
+            guard_state=ProcessStates.RUNNING,
+            out_state=ProcessStates.STOPPED)
+        supervisord.enforce_guards()
+        self.assertFalse(out_proc.spawned)
+
+    def test_enforce_guards_does_nothing_when_supervisor_not_running(self):
+        options = DummyOptions()
+        options.mood = SupervisorStates.RESTARTING
+        supervisord, guard_proc, out_proc = self._makeGuardedSupervisord(
+            options,
+            guard_state=ProcessStates.EXITED,
+            out_state=ProcessStates.RUNNING)
+        supervisord.enforce_guards()
+        self.assertFalse(out_proc.stop_called)
+        self.assertFalse(out_proc.guarded_stop)
+
+    def test_guard_transient_running_event_during_reap_does_not_count(self):
+        # when a guard process in STARTING is reaped and its laststart
+        # time is in the future (system clock rollback), finish() moves
+        # it through a transient RUNNING state (emitting an event)
+        # before it lands in EXITED; the transient RUNNING must not
+        # count as guard readiness
+        from supervisor import events
+        from supervisor.process import Subprocess
+        emitted = []
+        events.subscribe(events.ProcessStateEvent, emitted.append)
+        options = DummyOptions()
+        supervisord, guard_proc, out_proc = self._makeGuardedSupervisord(
+            options,
+            guard_state=ProcessStates.STARTING,
+            out_state=ProcessStates.RUNNING)
+        real_guard = Subprocess(guard_proc.config)
+        real_guard.state = ProcessStates.STARTING
+        real_guard.pid = 123
+        real_guard.laststart = time.time() + 100 # in the future
+        supervisord.process_groups['guard'].processes['guard'] = real_guard
+        real_guard.finish(123, 1)
+        # the transient RUNNING state was entered (and its event sent)
+        # during the reap, but the guard ended up in EXITED
+        self.assertTrue(any(e.__class__ is events.ProcessStateRunningEvent
+                            for e in emitted))
+        self.assertEqual(real_guard.get_state(), ProcessStates.EXITED)
+        self.assertFalse(supervisord.guard_ready(out_proc))
+        # the guarded process is stopped because the guard is not ready
+        supervisord.enforce_guards()
+        self.assertTrue(out_proc.stop_called)
+
+    def test_runforever_enforces_guards_before_transition(self):
+        options = DummyOptions()
+        options.test = True
+        supervisord, guard_proc, out_proc = self._makeGuardedSupervisord(
+            options,
+            guard_state=ProcessStates.EXITED,
+            out_state=ProcessStates.RUNNING)
+        supervisord.runforever()
+        self.assertTrue(out_proc.stop_called)
+        self.assertTrue(out_proc.guarded_stop)

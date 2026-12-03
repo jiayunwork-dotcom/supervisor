@@ -314,6 +314,15 @@ Process Control
             UNIX process ID (PID) of the process, or 0 if the process is not
             running.
 
+        .. describe:: guard_status
+
+            Only present if the process names a guard process via the
+            ``requires_running`` option in its ``[program:x]`` section.
+            One of ``ready`` (the guard process is ``RUNNING``),
+            ``blocked`` (the guard process is not ``RUNNING``), or
+            ``draining`` (a child process stopped because of a guard
+            outage has not been reaped yet).
+
 
     .. automethod:: getAllProcessInfo
 

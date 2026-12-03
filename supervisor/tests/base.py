@@ -393,6 +393,10 @@ class DummyProcess(object):
     listener_state = None
     group = None
     sent_signal = None
+    guarded_stop = False # true if stopped due to guard leaving RUNNING
+    guard_owed_start = False # true if a compensating start is owed
+    guard_interruptions = 0 # number of guard-offline stops initiated
+    guard_checker = None # callable returning guard readiness
 
     def __init__(self, config, state=None):
         self.config = config
@@ -470,6 +474,7 @@ class DummyProcess(object):
 
     def finish(self, pid, sts):
         self.finished = pid, sts
+        self.guarded_stop = False
 
     def give_up(self):
         from supervisor.process import ProcessStates
@@ -517,7 +522,8 @@ class DummyPConfig:
                  stderr_syslog=False,
                  redirect_stderr=False,
                  stopsignal=None, stopwaitsecs=10, stopasgroup=False, killasgroup=False,
-                 exitcodes=(0,), environment=None, serverurl=None):
+                 exitcodes=(0,), environment=None, serverurl=None,
+                 requires_running=None):
         self.options = options
         self.name = name
         self.command = command
@@ -553,6 +559,7 @@ class DummyPConfig:
         self.umask = umask
         self.autochildlogs_created = False
         self.serverurl = serverurl
+        self.requires_running = requires_running
 
     def get_path(self):
         return ["/bin", "/usr/bin", "/usr/local/bin"]
@@ -1042,6 +1049,7 @@ class DummyProcessGroup(object):
         self.dispatchers = {}
         self.unstopped_processes = []
         self.before_remove_called = False
+        self.processes = {}
 
     def transition(self):
         self.transitioned = True

@@ -838,7 +838,47 @@ class ServerOptions(Options):
                 )
 
         groups.sort()
+        self._validate_requires_running(groups)
         return groups
+
+    def _validate_requires_running(self, groups):
+        # Collect the namespecs of all "normal" processes (those defined
+        # via [program:x] sections) because only such processes may be
+        # named as the guard process of a requires_running option.
+        normal = {}
+        for group in groups:
+            if type(group) is not ProcessGroupConfig:
+                continue
+            for pconfig in group.process_configs:
+                if type(pconfig) is ProcessConfig:
+                    namespec = make_namespec(group.name, pconfig.name)
+                    normal[namespec] = pconfig
+
+        for group in groups:
+            for pconfig in group.process_configs:
+                spec = getattr(pconfig, 'requires_running', None)
+                if not spec:
+                    continue
+                own = make_namespec(group.name, pconfig.name)
+                guard_group, guard_process = split_namespec(spec)
+                if guard_process is None:
+                    raise ValueError(
+                        'requires_running value %r for process %s must be '
+                        'in the form group:name' % (spec, own))
+                guard_spec = make_namespec(guard_group, guard_process)
+                if guard_spec == own:
+                    raise ValueError(
+                        'process %s has requires_running=%s but a process '
+                        'cannot be its own guard' % (own, spec))
+                guard_pconfig = normal.get(guard_spec)
+                if guard_pconfig is None:
+                    raise ValueError(
+                        'process %s has requires_running=%s but no normal '
+                        'process with that name exists' % (own, spec))
+                if guard_pconfig.requires_running:
+                    raise ValueError(
+                        'process %s has requires_running=%s but that '
+                        'process itself sets requires_running' % (own, spec))
 
     def parse_fcgi_socket(self, sock, proc_uid, socket_owner, socket_mode,
             socket_backlog):
@@ -925,6 +965,15 @@ class ServerOptions(Options):
         serverurl = get(section, 'serverurl', None)
         if serverurl and serverurl.strip().upper() == 'AUTO':
             serverurl = None
+
+        # only normal [program:x] sections support naming a guard process
+        requires_running = None
+        if klass is ProcessConfig:
+            requires_running = get(section, 'requires_running', None)
+            if requires_running:
+                requires_running = requires_running.strip()
+                if not requires_running:
+                    requires_running = None
 
         # find uid from "user" option
         user = get(section, 'user', None)
@@ -1050,7 +1099,8 @@ class ServerOptions(Options):
                 exitcodes=exitcodes,
                 redirect_stderr=redirect_stderr,
                 environment=environment,
-                serverurl=serverurl)
+                serverurl=serverurl,
+                requires_running=requires_running)
 
             programs.append(pconfig)
 
@@ -1864,7 +1914,7 @@ class ProcessConfig(Config):
         'stderr_events_enabled', 'stderr_syslog',
         'stopsignal', 'stopwaitsecs', 'stopasgroup', 'killasgroup',
         'exitcodes', 'redirect_stderr' ]
-    optional_param_names = [ 'environment', 'serverurl' ]
+    optional_param_names = [ 'environment', 'serverurl', 'requires_running' ]
 
     def __init__(self, options, **params):
         self.options = options

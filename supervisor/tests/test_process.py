@@ -61,6 +61,10 @@ class SubprocessTests(unittest.TestCase):
         self.assertEqual(instance.pipes, {})
         self.assertEqual(instance.dispatchers, {})
         self.assertEqual(instance.spawnerr, None)
+        self.assertFalse(instance.guarded_stop)
+        self.assertFalse(instance.guard_owed_start)
+        self.assertEqual(instance.guard_interruptions, 0)
+        self.assertEqual(instance.guard_checker, None)
 
     def test_repr(self):
         options = DummyOptions()
@@ -1504,6 +1508,176 @@ class SubprocessTests(unittest.TestCase):
         process.transition()
         self.assertEqual(process.state, ProcessStates.BACKOFF)
         self.assertEqual(emitted_events, [])
+
+    def test_transition_stopped_to_starting_waits_for_guard(self):
+        from supervisor import events
+        emitted_events = []
+        events.subscribe(events.ProcessStateEvent, emitted_events.append)
+        from supervisor.states import ProcessStates, SupervisorStates
+        options = DummyOptions()
+        options.mood = SupervisorStates.RUNNING
+
+        pconfig = DummyPConfig(options, 'process', 'process', '/bin/process',
+                               requires_running='guard:guard')
+        process = self._makeOne(pconfig)
+        process.guard_checker = lambda: False
+        process.laststart = 0
+        process.state = ProcessStates.STOPPED
+        process.transition()
+        # the guard is not RUNNING: autostart must wait
+        self.assertEqual(process.state, ProcessStates.STOPPED)
+        self.assertEqual(emitted_events, [])
+
+        # once the guard is ready, autostart proceeds
+        process.guard_checker = lambda: True
+        process.transition()
+        self.assertEqual(process.state, ProcessStates.STARTING)
+
+    def test_transition_exited_to_starting_waits_for_guard(self):
+        from supervisor import events
+        emitted_events = []
+        events.subscribe(events.ProcessStateEvent, emitted_events.append)
+        from supervisor.states import ProcessStates, SupervisorStates
+        options = DummyOptions()
+        options.mood = SupervisorStates.RUNNING
+
+        pconfig = DummyPConfig(options, 'process', 'process', '/bin/process',
+                               requires_running='guard:guard')
+        from supervisor.datatypes import RestartUnconditionally
+        pconfig.autorestart = RestartUnconditionally
+        process = self._makeOne(pconfig)
+        process.guard_checker = lambda: False
+        process.laststart = 1
+        process.state = ProcessStates.EXITED
+        process.transition()
+        # the guard is not RUNNING: autorestart must wait
+        self.assertEqual(process.state, ProcessStates.EXITED)
+        self.assertEqual(emitted_events, [])
+
+        process.guard_checker = lambda: True
+        process.transition()
+        self.assertEqual(process.state, ProcessStates.STARTING)
+
+    def test_transition_backoff_to_starting_waits_for_guard(self):
+        from supervisor import events
+        emitted_events = []
+        events.subscribe(events.ProcessStateEvent, emitted_events.append)
+        from supervisor.states import ProcessStates, SupervisorStates
+        options = DummyOptions()
+        options.mood = SupervisorStates.RUNNING
+
+        pconfig = DummyPConfig(options, 'process', 'process', '/bin/process',
+                               requires_running='guard:guard')
+        process = self._makeOne(pconfig)
+        process.guard_checker = lambda: False
+        process.laststart = 1
+        process.delay = 0
+        process.backoff = 1
+        process.state = ProcessStates.BACKOFF
+        process.transition()
+        # the guard is not RUNNING: the retry must wait and the wait
+        # must not consume a retry (backoff is unchanged)
+        self.assertEqual(process.state, ProcessStates.BACKOFF)
+        self.assertEqual(process.backoff, 1)
+        self.assertEqual(emitted_events, [])
+
+        process.guard_checker = lambda: True
+        process.transition()
+        self.assertEqual(process.state, ProcessStates.STARTING)
+
+    def test_transition_no_guard_checker_means_not_blocked(self):
+        # a process with requires_running but no wired guard_checker
+        # (e.g. not under supervisord's control) is not blocked
+        from supervisor.states import ProcessStates, SupervisorStates
+        options = DummyOptions()
+        options.mood = SupervisorStates.RUNNING
+
+        pconfig = DummyPConfig(options, 'process', 'process', '/bin/process',
+                               requires_running='guard:guard')
+        process = self._makeOne(pconfig)
+        process.laststart = 0
+        process.state = ProcessStates.STOPPED
+        process.transition()
+        self.assertEqual(process.state, ProcessStates.STARTING)
+
+    def test_transition_stopped_administrative_stop_no_autostart(self):
+        from supervisor import events
+        emitted_events = []
+        events.subscribe(events.ProcessStateEvent, emitted_events.append)
+        from supervisor.states import ProcessStates, SupervisorStates
+        options = DummyOptions()
+        options.mood = SupervisorStates.RUNNING
+
+        pconfig = DummyPConfig(options, 'process', 'process', '/bin/process')
+        process = self._makeOne(pconfig)
+        process.laststart = 0
+        process.administrative_stop = True
+        process.state = ProcessStates.STOPPED
+        process.transition()
+        self.assertEqual(process.state, ProcessStates.STOPPED)
+        self.assertEqual(emitted_events, [])
+
+    def test_transition_exited_administrative_stop_no_autorestart(self):
+        from supervisor import events
+        emitted_events = []
+        events.subscribe(events.ProcessStateEvent, emitted_events.append)
+        from supervisor.states import ProcessStates, SupervisorStates
+        options = DummyOptions()
+        options.mood = SupervisorStates.RUNNING
+
+        pconfig = DummyPConfig(options, 'process', 'process', '/bin/process')
+        from supervisor.datatypes import RestartUnconditionally
+        pconfig.autorestart = RestartUnconditionally
+        process = self._makeOne(pconfig)
+        process.laststart = 1
+        process.administrative_stop = True
+        process.state = ProcessStates.EXITED
+        process.transition()
+        self.assertEqual(process.state, ProcessStates.EXITED)
+        self.assertEqual(emitted_events, [])
+
+    def test_spawn_clears_guard_owed_start(self):
+        from supervisor.states import ProcessStates
+        options = DummyOptions()
+        options.forkpid = 1
+        pconfig = DummyPConfig(options, 'process', '/bin/process')
+        process = self._makeOne(pconfig)
+        process.guard_owed_start = True
+        process.state = ProcessStates.STOPPED
+        process.spawn()
+        self.assertEqual(process.guard_owed_start, False)
+
+    def test_finish_clears_guarded_stop(self):
+        options = DummyOptions()
+        config = DummyPConfig(options, 'notthere', '/notthere',
+                              stdout_logfile='/tmp/foo')
+        instance = self._makeOne(config)
+        instance.config.options.pidhistory[123] = instance
+        instance.killing = True
+        instance.guarded_stop = True
+        instance.pipes = {'stdout':'','stderr':''}
+        from supervisor.states import ProcessStates
+        instance.state = ProcessStates.STOPPING
+        instance.pid = 123
+        instance.finish(123, 1)
+        self.assertEqual(instance.guarded_stop, False)
+
+    def test_guard_blocked(self):
+        options = DummyOptions()
+        pconfig = DummyPConfig(options, 'process', '/bin/process',
+                               requires_running='guard:guard')
+        process = self._makeOne(pconfig)
+        process.guard_checker = lambda: False
+        self.assertTrue(process.guard_blocked())
+        process.guard_checker = lambda: True
+        self.assertFalse(process.guard_blocked())
+
+    def test_guard_blocked_no_requires_running(self):
+        options = DummyOptions()
+        pconfig = DummyPConfig(options, 'process', '/bin/process')
+        process = self._makeOne(pconfig)
+        process.guard_checker = lambda: False
+        self.assertFalse(process.guard_blocked())
 
     def test_transition_starting_to_running(self):
         from supervisor import events

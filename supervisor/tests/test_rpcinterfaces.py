@@ -508,6 +508,143 @@ class SupervisorNamespaceXMLRPCInterfaceTests(TestBase):
         interface.startProcess('foo:*')
         self.assertEqual(interface.update_text, 'startProcessGroup')
 
+    def _makeGuardedSupervisord(self, options, guard_state, out_state,
+                                **out_pconfig_kw):
+        from supervisor.supervisord import Supervisor
+        supervisord = Supervisor(options)
+        guard_pconfig = DummyPConfig(options, 'guard', '/bin/guard')
+        guard_gconfig = DummyPGroupConfig(options, 'guard',
+                                          pconfigs=[guard_pconfig])
+        guard_group = DummyProcessGroup(guard_gconfig)
+        guard_proc = DummyProcess(guard_pconfig, state=guard_state)
+        guard_group.processes = {'guard': guard_proc}
+        out_pconfig = DummyPConfig(options, 'out', '/bin/out',
+                                   requires_running='guard:guard',
+                                   **out_pconfig_kw)
+        out_gconfig = DummyPGroupConfig(options, 'out',
+                                        pconfigs=[out_pconfig])
+        out_group = DummyProcessGroup(out_gconfig)
+        out_proc = DummyProcess(out_pconfig, state=out_state)
+        out_group.processes = {'out': out_proc}
+        supervisord.process_groups = {'guard': guard_group,
+                                      'out': out_group}
+        return supervisord, guard_proc, out_proc
+
+    def test_startProcess_guard_unavailable_when_guard_not_running(self):
+        from supervisor import xmlrpc
+        from supervisor.states import ProcessStates
+        options = DummyOptions()
+        supervisord, guard_proc, out_proc = self._makeGuardedSupervisord(
+            options, ProcessStates.STOPPED, ProcessStates.STOPPED)
+        interface = self._makeOne(supervisord)
+        try:
+            interface.startProcess('out')
+            self.fail('nothing raised')
+        except xmlrpc.RPCError as inst:
+            self.assertEqual(inst.code, xmlrpc.Faults.FAILED)
+            self.assertEqual(inst.text, 'FAILED: guard unavailable')
+        # the start was refused, not queued
+        self.assertFalse(out_proc.spawned)
+
+    def test_startProcess_guard_unavailable_nowait(self):
+        from supervisor import xmlrpc
+        from supervisor.states import ProcessStates
+        options = DummyOptions()
+        supervisord, guard_proc, out_proc = self._makeGuardedSupervisord(
+            options, ProcessStates.STOPPED, ProcessStates.STOPPED)
+        interface = self._makeOne(supervisord)
+        self._assertRPCError(xmlrpc.Faults.FAILED,
+                             interface.startProcess, 'out', False)
+        self.assertFalse(out_proc.spawned)
+
+    def test_startProcess_guard_unavailable_while_draining(self):
+        from supervisor import xmlrpc
+        from supervisor.states import ProcessStates
+        options = DummyOptions()
+        supervisord, guard_proc, out_proc = self._makeGuardedSupervisord(
+            options, ProcessStates.RUNNING, ProcessStates.STOPPING)
+        # the old child was stopped because of a guard outage and has
+        # not been reaped yet
+        out_proc.guarded_stop = True
+        interface = self._makeOne(supervisord)
+        self._assertRPCError(xmlrpc.Faults.FAILED,
+                             interface.startProcess, 'out')
+        self.assertFalse(out_proc.spawned)
+
+    def test_startProcess_guard_ready_starts(self):
+        from supervisor.states import ProcessStates
+        options = DummyOptions()
+        supervisord, guard_proc, out_proc = self._makeGuardedSupervisord(
+            options, ProcessStates.RUNNING, ProcessStates.STOPPED)
+        interface = self._makeOne(supervisord)
+        result = interface.startProcess('out', wait=False)
+        self.assertEqual(result, True)
+        self.assertTrue(out_proc.spawned)
+
+    def test_startProcess_wait_interrupted_by_guard_offline(self):
+        from supervisor import xmlrpc
+        from supervisor.states import ProcessStates
+        options = DummyOptions()
+        supervisord, guard_proc, out_proc = self._makeGuardedSupervisord(
+            options, ProcessStates.RUNNING, ProcessStates.STOPPED)
+        def spawn():
+            out_proc.spawned = True
+            out_proc.state = ProcessStates.STARTING
+        out_proc.spawn = spawn
+        interface = self._makeOne(supervisord)
+        callback = interface.startProcess('out')
+        self.assertTrue(out_proc.spawned)
+        # the guard goes offline before the child reaches RUNNING
+        guard_proc.state = ProcessStates.EXITED
+        supervisord.enforce_guards()
+        self.assertEqual(out_proc.guard_interruptions, 1)
+        self._assertRPCError(xmlrpc.Faults.FAILED, callback)
+        # a later instance reaching RUNNING does not count for this call
+        out_proc.state = ProcessStates.RUNNING
+        try:
+            callback()
+            self.fail('nothing raised')
+        except xmlrpc.RPCError as inst:
+            self.assertEqual(inst.code, xmlrpc.Faults.FAILED)
+            self.assertEqual(inst.text, 'FAILED: guard unavailable')
+
+    def test_startProcess_wait_succeeds_when_guard_stays_ready(self):
+        from supervisor.states import ProcessStates
+        options = DummyOptions()
+        supervisord, guard_proc, out_proc = self._makeGuardedSupervisord(
+            options, ProcessStates.RUNNING, ProcessStates.STOPPED)
+        def spawn():
+            out_proc.spawned = True
+            out_proc.state = ProcessStates.STARTING
+        out_proc.spawn = spawn
+        interface = self._makeOne(supervisord)
+        callback = interface.startProcess('out')
+        out_proc.state = ProcessStates.RUNNING
+        self.assertEqual(callback(), True)
+
+    def test_startProcess_enforces_guard_before_returning(self):
+        # the guard's death is discovered by the reap done inside
+        # startProcess: the stop flow for the just-spawned child must
+        # be initiated before the start call returns
+        from supervisor import xmlrpc
+        from supervisor.states import ProcessStates
+        options = DummyOptions()
+        supervisord, guard_proc, out_proc = self._makeGuardedSupervisord(
+            options, ProcessStates.RUNNING, ProcessStates.STOPPED)
+        def spawn():
+            out_proc.spawned = True
+            out_proc.state = ProcessStates.STARTING
+        out_proc.spawn = spawn
+        def reap():
+            guard_proc.state = ProcessStates.EXITED
+        supervisord.reap = reap
+        interface = self._makeOne(supervisord)
+        callback = interface.startProcess('out')
+        self.assertTrue(out_proc.stop_called)
+        self.assertTrue(out_proc.guarded_stop)
+        self.assertEqual(out_proc.guard_interruptions, 1)
+        self._assertRPCError(xmlrpc.Faults.FAILED, callback)
+
     def test_startProcessGroup(self):
         options = DummyOptions()
         pconfig1 = DummyPConfig(options, 'process1', __file__, priority=1,
@@ -735,6 +872,60 @@ class SupervisorNamespaceXMLRPCInterfaceTests(TestBase):
         supervisord.set_procattr('foo', 'stop', lambda: 'unstoppable')
         interface = self._makeOne(supervisord)
         self._assertRPCError(Faults.FAILED, interface.stopProcess, 'foo')
+
+    def test_stopProcess_guarded_without_child_returns_true(self):
+        from supervisor.states import ProcessStates
+        options = DummyOptions()
+        supervisord, guard_proc, out_proc = self._makeGuardedSupervisord(
+            options, ProcessStates.STOPPED, ProcessStates.STOPPED)
+        # a compensating start is pending and autostart is waiting for
+        # the guard; both must be cancelled by the stop request
+        out_proc.guard_owed_start = True
+        interface = self._makeOne(supervisord)
+        result = interface.stopProcess('out')
+        self.assertEqual(result, True)
+        self.assertFalse(out_proc.guard_owed_start)
+        self.assertTrue(out_proc.administrative_stop)
+        self.assertFalse(out_proc.stop_called)
+
+    def test_stopProcess_guarded_without_child_returns_true_nowait(self):
+        from supervisor.states import ProcessStates
+        options = DummyOptions()
+        supervisord, guard_proc, out_proc = self._makeGuardedSupervisord(
+            options, ProcessStates.STOPPED, ProcessStates.EXITED)
+        out_proc.guard_owed_start = True
+        interface = self._makeOne(supervisord)
+        result = interface.stopProcess('out', wait=False)
+        self.assertEqual(result, True)
+        self.assertFalse(out_proc.guard_owed_start)
+        self.assertTrue(out_proc.administrative_stop)
+
+    def test_stopProcess_guarded_running_stops_and_cancels(self):
+        from supervisor.states import ProcessStates
+        options = DummyOptions()
+        supervisord, guard_proc, out_proc = self._makeGuardedSupervisord(
+            options, ProcessStates.RUNNING, ProcessStates.RUNNING)
+        out_proc.guard_owed_start = True
+        interface = self._makeOne(supervisord)
+        result = interface.stopProcess('out', wait=False)
+        self.assertEqual(result, True)
+        self.assertTrue(out_proc.stop_called)
+        self.assertFalse(out_proc.guard_owed_start)
+        self.assertTrue(out_proc.administrative_stop)
+
+    def test_stopProcess_guarded_draining_returns_true_and_cancels(self):
+        from supervisor.states import ProcessStates
+        options = DummyOptions()
+        supervisord, guard_proc, out_proc = self._makeGuardedSupervisord(
+            options, ProcessStates.EXITED, ProcessStates.STOPPING)
+        # the child is being stopped because of the guard outage
+        out_proc.guarded_stop = True
+        out_proc.guard_owed_start = True
+        interface = self._makeOne(supervisord)
+        result = interface.stopProcess('out')
+        self.assertEqual(result, True)
+        self.assertFalse(out_proc.guard_owed_start)
+        self.assertTrue(out_proc.administrative_stop)
 
     def test_stopProcessGroup(self):
         options = DummyOptions()
@@ -1370,6 +1561,43 @@ class SupervisorNamespaceXMLRPCInterfaceTests(TestBase):
         data = interface.getProcessInfo('foo')
         self.assertEqual(data['statename'], 'UNKNOWN')
         self.assertEqual(data['description'], '')
+
+    def test_getProcessInfo_no_guard_status_when_unguarded(self):
+        from supervisor.states import ProcessStates
+        options = DummyOptions()
+        pconfig = DummyPConfig(options, 'foo', '/bin/foo')
+        supervisord = PopulatedDummySupervisor(options, 'foo', pconfig)
+        interface = self._makeOne(supervisord)
+        data = interface.getProcessInfo('foo')
+        self.assertTrue('guard_status' not in data)
+
+    def test_getProcessInfo_guard_status_ready(self):
+        from supervisor.states import ProcessStates
+        options = DummyOptions()
+        supervisord, guard_proc, out_proc = self._makeGuardedSupervisord(
+            options, ProcessStates.RUNNING, ProcessStates.RUNNING)
+        interface = self._makeOne(supervisord)
+        data = interface.getProcessInfo('out')
+        self.assertEqual(data['guard_status'], 'ready')
+
+    def test_getProcessInfo_guard_status_blocked(self):
+        from supervisor.states import ProcessStates
+        options = DummyOptions()
+        supervisord, guard_proc, out_proc = self._makeGuardedSupervisord(
+            options, ProcessStates.STOPPED, ProcessStates.STOPPED)
+        interface = self._makeOne(supervisord)
+        data = interface.getProcessInfo('out')
+        self.assertEqual(data['guard_status'], 'blocked')
+
+    def test_getProcessInfo_guard_status_draining(self):
+        from supervisor.states import ProcessStates
+        options = DummyOptions()
+        supervisord, guard_proc, out_proc = self._makeGuardedSupervisord(
+            options, ProcessStates.RUNNING, ProcessStates.STOPPING)
+        out_proc.guarded_stop = True
+        interface = self._makeOne(supervisord)
+        data = interface.getProcessInfo('out')
+        self.assertEqual(data['guard_status'], 'draining')
 
     def test_getProcessInfo_bad_name_when_bad_process(self):
         from supervisor import xmlrpc

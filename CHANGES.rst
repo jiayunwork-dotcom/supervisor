@@ -1,3 +1,25 @@
+Unreleased
+----------
+
+- Added a new ``requires_running`` option for ``[program:x]`` sections.
+  It names a "guard" process (in ``group:name`` form, referring to
+  another normal program) that must be in the ``RUNNING`` state before
+  the program's process is allowed to start.  While the guard is not
+  ``RUNNING``, autostart, autorestart, and start retries of the
+  guarded process all wait without consuming ``startretries``.  If the
+  guard leaves the ``RUNNING`` state, the guarded process is stopped
+  via the normal stop flow, and once the guard is ``RUNNING`` again and
+  the interrupted child has been reaped, one compensating start is
+  performed even if ``autorestart`` is ``false``.  Reading the
+  configuration fails if the guard process does not exist as a normal
+  process, if a process names itself, or if the guard itself sets
+  ``requires_running``.  ``supervisor.startProcess()`` now fails with a
+  ``FAILED`` fault (``guard unavailable``) instead of queueing a start
+  while the guard is unavailable, ``supervisor.stopProcess()`` cancels
+  pending guard-driven starts, and ``supervisor.getProcessInfo()``
+  reports a ``guard_status`` key (``ready``, ``blocked``, or
+  ``draining``) for guarded processes.
+
 4.3.0 (2025-08-23)
 ------------------
 

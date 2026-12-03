@@ -55,6 +55,13 @@ class Subprocess(object):
     exitstatus = None # status attached to dead process by finish()
     spawnerr = None # error message attached by spawn() if any
     group = None # ProcessGroup instance if process is in the group
+    guarded_stop = False # true if a stop was initiated because the guard
+                         # process left RUNNING and the child is not yet reaped
+    guard_owed_start = False # true if a compensating start is owed because
+                             # the guard process interrupted this process
+    guard_interruptions = 0 # number of guard-offline stops initiated
+    guard_checker = None # callable returning guard readiness (set by
+                         # supervisord for processes with requires_running)
 
     def __init__(self, config):
         """Constructor.
@@ -184,6 +191,18 @@ class Subprocess(object):
             raise AssertionError('Assertion failed for %s: %s not in %s' %  (
                 processname, current_state, allowable_states))
 
+    def guard_blocked(self):
+        """Return True if this process names a guard process via
+        requires_running and the guard is not currently ready (not in
+        the RUNNING state).  While blocked, no child process may be
+        created for this process."""
+        if not getattr(self.config, 'requires_running', None):
+            return False
+        checker = self.guard_checker
+        if checker is None:
+            return False
+        return not checker()
+
     def record_spawnerr(self, msg):
         self.spawnerr = msg
         self.config.options.logger.info("spawnerr: %s" % msg)
@@ -206,6 +225,7 @@ class Subprocess(object):
         self.exitstatus = None
         self.system_stop = False
         self.administrative_stop = False
+        self.guard_owed_start = False
 
         self.laststart = time.time()
 
@@ -613,6 +633,7 @@ class Subprocess(object):
                 self.config.options.logger.warn(msg)
 
         self.pid = 0
+        self.guarded_stop = False
         self.config.options.close_parent_pipes(self.pipes)
         self.pipes = {}
         self.dispatchers = {}
@@ -663,8 +684,11 @@ class Subprocess(object):
 
         if self.config.options.mood > SupervisorStates.RESTARTING:
             # dont start any processes if supervisor is shutting down
+            guard_blocked = self.guard_blocked()
             if state == ProcessStates.EXITED:
-                if self.config.autorestart:
+                if (self.config.autorestart
+                        and not self.administrative_stop
+                        and not guard_blocked):
                     if self.config.autorestart is RestartUnconditionally:
                         # EXITED -> STARTING
                         self.spawn()
@@ -673,12 +697,14 @@ class Subprocess(object):
                             # EXITED -> STARTING
                             self.spawn()
             elif state == ProcessStates.STOPPED and not self.laststart:
-                if self.config.autostart:
+                if (self.config.autostart
+                        and not self.administrative_stop
+                        and not guard_blocked):
                     # STOPPED -> STARTING
                     self.spawn()
             elif state == ProcessStates.BACKOFF:
                 if self.backoff <= self.config.startretries:
-                    if now > self.delay:
+                    if now > self.delay and not guard_blocked:
                         # BACKOFF -> STARTING
                         self.spawn()
 

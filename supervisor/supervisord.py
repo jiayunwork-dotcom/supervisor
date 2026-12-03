@@ -41,7 +41,9 @@ from supervisor.compat import as_string
 from supervisor.options import ServerOptions
 from supervisor.options import decode_wait_status
 from supervisor.options import signame
+from supervisor.options import split_namespec
 from supervisor import events
+from supervisor.states import ProcessStates
 from supervisor.states import SupervisorStates
 from supervisor.states import getProcessStateDescription
 
@@ -115,9 +117,89 @@ class Supervisor:
         if name not in self.process_groups:
             config.after_setuid()
             self.process_groups[name] = config.make_group()
+            self._update_guard_checkers()
             events.notify(events.ProcessGroupAddedEvent(name))
             return True
         return False
+
+    def _update_guard_checkers(self):
+        for group in self.process_groups.values():
+            for proc in group.processes.values():
+                if getattr(proc.config, 'requires_running', None):
+                    proc.guard_checker = lambda proc=proc: self.guard_ready(proc)
+
+    def guard_process(self, proc):
+        """ Return the guard process named by proc's requires_running
+        option, or None if proc has no guard or the guard cannot be
+        found among the active process groups. """
+        spec = getattr(proc.config, 'requires_running', None)
+        if not spec:
+            return None
+        group_name, process_name = split_namespec(spec)
+        group = self.process_groups.get(group_name)
+        if group is None:
+            return None
+        return group.processes.get(process_name)
+
+    def guard_ready(self, proc):
+        """ Return True if the guard process named by proc's
+        requires_running option is currently in the RUNNING state. """
+        guard = self.guard_process(proc)
+        if guard is None:
+            return False
+        return guard.get_state() == ProcessStates.RUNNING
+
+    def guard_available(self, proc):
+        """ Return True if a guarded process may be started now: its
+        guard is RUNNING and no child stopped because of a guard outage
+        is still waiting to be reaped. """
+        return self.guard_ready(proc) and not proc.guarded_stop
+
+    def guard_status(self, proc):
+        """ Return the guard status string reported for proc via the
+        RPC interface: 'draining' while a child stopped because of a
+        guard outage has not been reaped yet, otherwise 'ready' or
+        'blocked' depending on whether the guard is RUNNING. """
+        if proc.guarded_stop:
+            return 'draining'
+        if self.guard_ready(proc):
+            return 'ready'
+        return 'blocked'
+
+    def enforce_guard(self, proc):
+        """ Enforce the guard invariants for a single process: if its
+        guard left the RUNNING state, initiate the normal stop flow;
+        if the guard is ready again and a compensating start is owed
+        for a previous interruption, perform it. """
+        if not getattr(proc.config, 'requires_running', None):
+            return
+        if self.guard_ready(proc):
+            if (proc.guard_owed_start and not proc.guarded_stop
+                    and proc.get_state() == ProcessStates.STOPPED):
+                # the guard is ready again and the child that was
+                # stopped because of the outage has been reaped: do the
+                # compensating start owed for that interruption, even
+                # if autorestart is disabled
+                proc.guard_owed_start = False
+                proc.spawn()
+        else:
+            if (not proc.guarded_stop and proc.get_state() in
+                    (ProcessStates.STARTING, ProcessStates.RUNNING)):
+                # the guard left RUNNING: initiate the existing stop
+                # flow for the still-alive child
+                proc.guarded_stop = True
+                proc.guard_owed_start = True
+                proc.guard_interruptions += 1
+                proc.stop()
+
+    def enforce_guards(self):
+        if self.options.mood <= SupervisorStates.RESTARTING:
+            # dont start or stop anything on behalf of guards while
+            # supervisor is shutting down
+            return
+        for group in self.process_groups.values():
+            for proc in group.processes.values():
+                self.enforce_guard(proc)
 
     def remove_process_group(self, name):
         if self.process_groups[name].get_unstopped_processes():
@@ -251,6 +333,8 @@ class Supervisor:
                         self.options.poller.unregister_writable(fd)
                     except:
                         pass
+
+            self.enforce_guards()
 
             for group in pgroups:
                 group.transition()
