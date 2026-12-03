@@ -1226,3 +1226,192 @@ class stripEscapeTests(unittest.TestCase):
     def test_noansi(self):
         noansi = b'Hello world... this is longer than a token!'
         self.assertEqual(self._callFUT(noansi), noansi)
+
+
+class POutputDispatcherRedactionTests(unittest.TestCase):
+    def setUp(self):
+        from supervisor.events import clear
+        clear()
+        self._loggers = []
+
+    def tearDown(self):
+        from supervisor.events import clear
+        clear()
+        for logger in self._loggers:
+            logger.close()
+
+    def _getTargetClass(self):
+        from supervisor.dispatchers import POutputDispatcher
+        return POutputDispatcher
+
+    def _makeOne(self, secrets, capture_maxbytes=0, events_enabled=False,
+                 real_capture_logger=False):
+        options = DummyOptions()
+        if real_capture_logger:
+            from supervisor.loggers import getLogger
+            options.getLogger = getLogger
+        config = DummyPConfig(
+            options, 'process1', '/bin/process1',
+            stdout_logfile='/tmp/redact.log',
+            stdout_capture_maxbytes=capture_maxbytes,
+            stdout_events_enabled=events_enabled,
+            redact_secrets=secrets)
+        process = DummyProcess(config)
+        from supervisor import events
+        etype = events.ProcessCommunicationStdoutEvent
+        dispatcher = self._getTargetClass()(process, etype, 0)
+        for logger in (dispatcher.normallog, dispatcher.capturelog):
+            if logger is not None and hasattr(logger, 'close'):
+                self._loggers.append(logger)
+        return dispatcher, options
+
+    def _feed(self, dispatcher, *chunks):
+        for chunk in chunks:
+            dispatcher.output_buffer += chunk
+            dispatcher.record_output()
+
+    def test_no_redact_env_keeps_legacy_path(self):
+        options = DummyOptions()
+        config = DummyPConfig(options, 'process1', '/bin/process1')
+        process = DummyProcess(config)
+        from supervisor import events
+        dispatcher = self._getTargetClass()(
+            process, events.ProcessCommunicationStdoutEvent, 0)
+        self.assertIsNone(dispatcher.redactor)
+        self.assertIsNone(dispatcher.tokenizer)
+
+    def test_secret_in_single_read(self):
+        d, _ = self._makeOne([b'secret'])
+        self._feed(d, b'xxsecretxx')
+        d.flush_redacted()
+        self.assertEqual(b''.join(d.childlog.data), b'xx******xx')
+
+    def test_secret_split_across_reads(self):
+        d, _ = self._makeOne([b'secret'])
+        self._feed(d, b'xxsec', b'retxx')
+        d.flush_redacted()
+        self.assertEqual(b''.join(d.childlog.data), b'xx******xx')
+
+    def test_chunk_independence(self):
+        stream = b'pre secret middle secret end'
+        outputs = []
+        for chunks in ([stream],
+                       [stream[:4], stream[4:12], stream[12:]],
+                       [bytes([b]) for b in stream]):
+            d, _ = self._makeOne([b'secret'])
+            self._feed(d, *chunks)
+            d.flush_redacted()
+            outputs.append(b''.join(d.childlog.data))
+        self.assertEqual(outputs[0], outputs[1])
+        self.assertEqual(outputs[1], outputs[2])
+        self.assertNotIn(b'secret', outputs[0])
+
+    def test_overlapping_secret_values(self):
+        d, _ = self._makeOne([b'ab', b'abc'])
+        self._feed(d, b'zabcz')
+        d.flush_redacted()
+        self.assertEqual(b''.join(d.childlog.data), b'z***z')
+
+    def test_mainlog_copy_is_redacted(self):
+        from supervisor import loggers
+        from supervisor import events
+        options = DummyOptions()
+        options.loglevel = loggers.LevelsByName.TRAC
+        config = DummyPConfig(options, 'process1', '/bin/process1',
+                              stdout_logfile='/tmp/redact.log',
+                              redact_secrets=[b'secret'])
+        process = DummyProcess(config)
+        d = self._getTargetClass()(
+            process, events.ProcessCommunicationStdoutEvent, 0)
+        self._feed(d, b'the secret word')
+        d.flush_redacted()
+        self.assertNotIn('secret', '\n'.join(options.logger.data))
+
+    def test_log_event_is_redacted(self):
+        from supervisor import events
+        received = []
+        events.subscribe(events.EventTypes.PROCESS_LOG_STDOUT,
+                         lambda e: received.append(e.data))
+        d, _ = self._makeOne([b'secret'], events_enabled=True)
+        self._feed(d, b'pre secret post')
+        d.flush_redacted()
+        self.assertTrue(received)
+        self.assertTrue(all(b'secret' not in e for e in received))
+        self.assertIn(b'pre ****** post', received)
+
+    def test_capture_event_is_redacted(self):
+        from supervisor.events import ProcessCommunicationEvent
+        from supervisor.events import subscribe
+        received = []
+        subscribe(ProcessCommunicationEvent,
+                  lambda e: received.append(e.data))
+        d, _ = self._makeOne([b'secret'], capture_maxbytes=1000,
+                             real_capture_logger=True)
+        begin = ProcessCommunicationEvent.BEGIN_TOKEN
+        end = ProcessCommunicationEvent.END_TOKEN
+        self._feed(d, b'normal ', begin, b'secret', end, b' tail')
+        d.flush_redacted()
+        self.assertEqual(received, [b'******'])
+
+    def test_secret_half_in_capture_region(self):
+        from supervisor.events import ProcessCommunicationEvent
+        from supervisor.events import subscribe
+        received = []
+        subscribe(ProcessCommunicationEvent,
+                  lambda e: received.append(e.data))
+        d, _ = self._makeOne([b'secret'], capture_maxbytes=1000,
+                             real_capture_logger=True)
+        begin = ProcessCommunicationEvent.BEGIN_TOKEN
+        end = ProcessCommunicationEvent.END_TOKEN
+        # 'sec' before the region, 'ret' inside it
+        self._feed(d, b'a sec', begin[:5])
+        d.output_buffer += begin[5:] + b'ret' + end + b'x'
+        d.record_output()
+        d.flush_redacted()
+        self.assertEqual(b''.join(received), b'***')
+        self.assertNotIn(b'secret', b''.join(received))
+
+    def test_markers_are_plain_bytes_without_capture(self):
+        from supervisor.events import ProcessCommunicationEvent
+        d, _ = self._makeOne([b'secret'])
+        begin = ProcessCommunicationEvent.BEGIN_TOKEN
+        end = ProcessCommunicationEvent.END_TOKEN
+        d.output_buffer = b'abc' + begin + b'secret' + end + b'def'
+        d.record_output()
+        d.flush_redacted()
+        expected = b'abc' + begin + b'******' + end + b'def'
+        self.assertEqual(b''.join(d.childlog.data), expected)
+
+    def test_unclosed_capture_region_emits_no_event(self):
+        from supervisor.events import ProcessCommunicationEvent
+        from supervisor.events import subscribe
+        received = []
+        subscribe(ProcessCommunicationEvent,
+                  lambda e: received.append(e))
+        d, _ = self._makeOne([b'secret'], capture_maxbytes=1000,
+                             real_capture_logger=True)
+        d.output_buffer = (b'x' + ProcessCommunicationEvent.BEGIN_TOKEN +
+                           b'yy')
+        d.record_output()
+        d.flush_redacted()
+        self.assertEqual(received, [])
+
+    def test_eof_retains_no_raw_bytes(self):
+        d, _ = self._makeOne([b'secret'])
+        self._feed(d, b'value=sec')
+        d.flush_redacted()
+        self.assertEqual(d.redactor.pending, b'')
+        self.assertEqual(d.redactor.barriers, [])
+
+    def test_incomplete_secret_at_eof_not_masked(self):
+        d, _ = self._makeOne([b'secret'])
+        self._feed(d, b'value=sec')
+        d.flush_redacted()
+        self.assertEqual(b''.join(d.childlog.data), b'value=sec')
+
+    def test_pending_below_longest_secret_between_reads(self):
+        secret = b'secret123'
+        d, _ = self._makeOne([secret])
+        d.output_buffer = b'abcdef'
+        d.record_output()
+        self.assertLess(len(d.redactor.pending), len(secret))

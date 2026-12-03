@@ -1,6 +1,20 @@
 Unreleased
 ----------
 
+- Added a ``redact_env`` option for ``[program:x]`` sections.  It takes a
+  comma-separated list of environment variable names whose expanded
+  values are treated as secrets.  Every byte of any occurrence of those
+  values in the program's stdout or stderr is replaced with ``*`` before
+  the data reaches child log files, the main supervisord log, syslog,
+  ``PROCESS_LOG`` events, and ``PROCESS_COMMUNICATION`` capture events.
+  Each pipe is handled independently, secrets split across reads or
+  across a capture region boundary are still masked, and the result does
+  not depend on how the output is chunked.  Reading the configuration
+  raises ``ValueError`` for an empty name list, an empty or undefined
+  variable name, a value outside 1-256 bytes, a value containing ``*``,
+  or when ``strip_ansi`` is also enabled.  Error messages never include
+  the secret value.
+
 - Added a new ``requires_running`` option for ``[program:x]`` sections.
   It names a "guard" process (in ``group:name`` form, referring to
   another normal program) that must be in the ``RUNNING`` state before

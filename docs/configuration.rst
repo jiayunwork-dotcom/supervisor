@@ -1139,6 +1139,35 @@ where specified.
 
   *Introduced*: 3.0
 
+``redact_env``
+
+  A comma-separated list of environment variable names whose values are
+  treated as secrets.  Whenever a process writes one of those values to
+  its stdout or stderr, every byte of every occurrence is replaced with
+  a ``*`` character before the output reaches the process log file, the
+  main :program:`supervisord` log, syslog, ``PROCESS_LOG`` events, and
+  ``PROCESS_COMMUNICATION`` capture events.  Whitespace surrounding each
+  name is ignored.  The secret value is taken from this section's
+  expanded ``environment`` (the same value the child process receives),
+  encoded as UTF-8.
+
+  Each named variable must be defined in ``environment``; its value must
+  be between 1 and 256 bytes long and must not contain a ``*`` character.
+  The option cannot be used together with the global ``strip_ansi``
+  setting.  A present but empty name list is a configuration error.
+  Redaction is applied independently to each pipe; a secret that is
+  split across several reads, or half in ordinary output and half inside
+  a capture region, is still masked.  Capture length accounting is
+  unchanged.  Between two reads, the extra raw output retained solely to
+  detect a secret is always smaller than the longest configured secret.
+  Programs that omit the option behave exactly as before.
+
+  *Default*: No redaction
+
+  *Required*:  No.
+
+  *Introduced*: 4.3.0
+
 ``directory``
 
   A file path representing a directory to which :program:`supervisord`
@@ -1212,6 +1241,7 @@ where specified.
    stderr_capture_maxbytes=1MB
    stderr_events_enabled=false
    environment=A="1",B="2"
+   redact_env=A,B
    serverurl=AUTO
 
 The following example shows two programs where one acts as the guard

@@ -635,7 +635,9 @@ mode and if ``stdout_events_enabled`` or ``stderr_events_enabled``
 config options are set to ``true``.  This event type is abstract, it
 will never be sent directly.  Subscribing to this event type will
 cause a subscriber to receive event notifications for all subtypes of
-``PROCESS_LOG``.
+``PROCESS_LOG``.  If the emitting program sets ``redact_env``, the
+event payload contains the redacted bytes; secret values never reach
+event listeners.
 
 *Name*: ``PROCESS_LOG``
 
@@ -691,7 +693,10 @@ between ``<!--XSUPERVISOR:BEGIN-->`` and ``<!--XSUPERVISOR:END-->``
 tags in its output.  This event type is abstract, it will never be
 sent directly.  Subscribing to this event type will cause a subscriber
 to receive event notifications for all subtypes of
-``PROCESS_COMMUNICATION``.
+``PROCESS_COMMUNICATION``.  If the emitting program sets
+``redact_env``, any secret inside a captured message is replaced with
+``*`` before the event is sent, including a secret split across the
+boundary of the capture region.
 
 *Name*: ``PROCESS_COMMUNICATION``
 

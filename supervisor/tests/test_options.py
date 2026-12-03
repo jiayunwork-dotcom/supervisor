@@ -1782,6 +1782,108 @@ class ServerOptionsTests(unittest.TestCase):
         expected = "/foo/bar:%s" % os.environ['PATH']
         self.assertEqual(pconfigs[0].environment['PATH'], expected)
 
+    def _redact_config(self, body):
+        from supervisor.options import UnhosedConfigParser
+        instance = self._makeOne()
+        text = lstrip("""\
+        [program:foo]
+        command = /bin/foo
+        %s
+        """ % body)
+        parser = UnhosedConfigParser()
+        parser.read_string(text)
+        return instance.processes_from_section(
+            parser, 'program:foo', 'bar')
+
+    def test_redact_env_resolves_secret_values(self):
+        pconfigs = self._redact_config(
+            'environment = TOKEN="s3cr3t", OTHER="x"\n'
+            'redact_env = TOKEN , OTHER\n')
+        self.assertEqual(pconfigs[0].redact_secrets, [b's3cr3t', b'x'])
+
+    def test_redact_env_uses_expanded_environment(self):
+        pconfigs = self._redact_config(
+            'environment = TOKEN="abc%(process_num)d"\n'
+            'redact_env = TOKEN\n')
+        self.assertEqual(pconfigs[0].redact_secrets, [b'abc0'])
+
+    def test_redact_env_omitted_is_none(self):
+        pconfigs = self._redact_config('')
+        self.assertIsNone(pconfigs[0].redact_secrets)
+
+    def test_redact_env_whitespace_only_is_none(self):
+        pconfigs = self._redact_config('redact_env =   \n')
+        self.assertIsNone(pconfigs[0].redact_secrets)
+
+    def test_redact_env_empty_name_raises(self):
+        for body in ('environment=A=1,B=2\nredact_env=A,,B\n',
+                     'environment=A=1\nredact_env= , A\n',
+                     'environment=A=1\nredact_env=,\n'):
+            self.assertRaises(ValueError, self._redact_config, body)
+
+    def test_redact_env_undefined_name_raises_without_value(self):
+        try:
+            self._redact_config(
+                'environment=A=1\nredact_env=MISSING\n')
+        except ValueError as e:
+            msg = str(e)
+            self.assertIn('MISSING', msg)
+            # the unrelated value of A must not appear
+            self.assertNotIn('1', msg.split('MISSING')[1])
+        else:
+            self.fail('expected ValueError')
+
+    def test_redact_env_value_too_long_raises(self):
+        big = 'y' * 257
+        try:
+            self._redact_config(
+                'environment=BIG="%s"\nredact_env=BIG\n' % big)
+        except ValueError as e:
+            self.assertNotIn(big, str(e))
+        else:
+            self.fail('expected ValueError')
+
+    def test_redact_env_empty_value_raises(self):
+        self.assertRaises(
+            ValueError, self._redact_config,
+            'environment=EMPTY=""\nredact_env=EMPTY\n')
+
+    def test_redact_env_star_value_raises_without_value(self):
+        try:
+            self._redact_config(
+                'environment=STAR="a*b"\nredact_env=STAR\n')
+        except ValueError as e:
+            self.assertNotIn('a*b', str(e))
+        else:
+            self.fail('expected ValueError')
+
+    def test_redact_env_conflicts_with_strip_ansi(self):
+        from supervisor.options import UnhosedConfigParser
+        instance = self._makeOne()
+        instance.strip_ansi = True
+        parser = UnhosedConfigParser()
+        parser.read_string(lstrip("""\
+        [program:foo]
+        command = /bin/foo
+        environment=A=1
+        redact_env=A
+        """))
+        self.assertRaises(
+            ValueError, instance.processes_from_section,
+            parser, 'program:foo', 'bar')
+
+    def test_redact_env_utf8_value(self):
+        pconfigs = self._redact_config(
+            'environment=U="tést"\nredact_env=U\n')
+        self.assertEqual(pconfigs[0].redact_secrets,
+                         ['tést'.encode('utf-8')])
+
+    def test_redact_env_max_length_boundary(self):
+        exact = 'z' * 256
+        pconfigs = self._redact_config(
+            'environment=OK="%s"\nredact_env=OK\n' % exact)
+        self.assertEqual(pconfigs[0].redact_secrets, [exact.encode('utf-8')])
+
     def test_processes_from_section_redirect_stderr_with_filename(self):
         instance = self._makeOne()
         text = lstrip("""\

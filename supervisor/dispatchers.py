@@ -10,6 +10,11 @@ from supervisor.events import ProcessLogStdoutEvent
 from supervisor.states import EventListenerStates
 from supervisor.states import getEventListenerStateDescription
 from supervisor import loggers
+from supervisor.redaction import CaptureTokenizer
+from supervisor.redaction import Redactor
+from supervisor.redaction import CAPTURE
+from supervisor.redaction import MODE
+from supervisor.redaction import PAYLOAD
 
 class PDispatcher:
     """ Asyncore dispatcher for mainloop, representing a process channel
@@ -109,6 +114,28 @@ class POutputDispatcher(PDispatcher):
         self.stdout_events_enabled = config.stdout_events_enabled
         self.stderr_events_enabled = config.stderr_events_enabled
 
+        # Streaming redaction.  When the program names secrets, every byte
+        # of their occurrences is replaced before any consumer sees the
+        # output.  Without the option the historical code path is kept
+        # byte for byte.  Capture markers are only recognized as markers
+        # when capture is enabled for this channel; otherwise they are
+        # ordinary output bytes and take part in secret matching.
+        self.redact_secrets = getattr(config, 'redact_secrets', None)
+        self.redact_capture_enabled = self.capturelog is not None
+        if self.redact_secrets:
+            if self.redact_capture_enabled:
+                self.tokenizer = CaptureTokenizer(
+                    begintoken, endtoken, find_prefix_at_end)
+            else:
+                self.tokenizer = None
+            self.redactor = Redactor(
+                self.redact_secrets,
+                on_emit=self._redacted_emit,
+                on_barrier=self._redacted_barrier)
+        else:
+            self.tokenizer = None
+            self.redactor = None
+
     def _init_normallog(self):
         """
         Configure the "normal" (non-capture) log for this channel of this
@@ -170,13 +197,15 @@ class POutputDispatcher(PDispatcher):
                 for handler in log.handlers:
                     handler.reopen()
 
-    def _log(self, data):
+    def _log(self, data, childlog=None):
         if data:
             config = self.process.config
             if config.options.strip_ansi:
                 data = stripEscapes(data)
-            if self.childlog:
-                self.childlog.info(data)
+            if childlog is None:
+                childlog = self.childlog
+            if childlog:
+                childlog.info(data)
             if self.log_to_mainlog:
                 if not isinstance(data, bytes):
                     text = data
@@ -202,7 +231,55 @@ class POutputDispatcher(PDispatcher):
                             self.process.pid, data)
                     )
 
+    def _redacted_emit(self, data, captured):
+        """Redactor callback: route a finalized chunk to its original sink.
+
+        ``captured`` decides whether the bytes came from a capture region
+        (capturelog) or ordinary output (normallog and the main log/log
+        events).  The bytes have already been redacted.
+        """
+        if captured:
+            # Capture region data is only collected for the capture event.
+            if self.capturelog is not None:
+                self.capturelog.info(data)
+        else:
+            self._log(data, childlog=self.normallog)
+
+    def _redacted_barrier(self, captured):
+        """Redactor callback mirroring a capture token mode switch.
+
+        Entering capture mode just points future captured bytes at the
+        capture log.  Leaving it closes the region and emits the capture
+        event, exactly like the historical toggle_capturemode().
+        """
+        self.capturemode = captured
+        if self.capturelog is None:
+            return
+        if captured:
+            self.childlog = self.capturelog
+        else:
+            for handler in self.capturelog.handlers:
+                handler.flush()
+            data = self.capturelog.getvalue()
+            channel = self.channel
+            procname = self.process.config.name
+            event = self.event_type(self.process, self.process.pid, data)
+            notify(event)
+
+            msg = "%(procname)r %(channel)s emitted a comm event"
+            self.process.config.options.logger.debug(msg,
+                                                     procname=procname,
+                                                     channel=channel)
+            for handler in self.capturelog.handlers:
+                handler.remove()
+                handler.reopen()
+            self.childlog = self.normallog
+
     def record_output(self):
+        if self.redactor is not None:
+            self._record_output_redacted()
+            return
+
         if self.capturelog is None:
             # shortcut trying to find capture data
             data = self.output_buffer
@@ -237,6 +314,49 @@ class POutputDispatcher(PDispatcher):
 
         if after:
             self.record_output()
+
+    def _record_output_redacted(self):
+        """Push buffered raw bytes through the tokenizer and redactor.
+
+        With capture enabled the tokenizer reproduces the historical
+        capture-marker recognition (markers are skipped while matching
+        secrets); without it every byte is ordinary payload, so markers
+        take part in secret matching like any other byte.
+        """
+        if not self.output_buffer:
+            return
+        data = self.output_buffer
+        self.output_buffer = b''
+        if self.tokenizer is None:
+            self.redactor.feed(data, False)
+            return
+        for kind, chunk, captured in self.tokenizer.feed(data):
+            if kind == PAYLOAD:
+                self.redactor.feed(chunk, captured == CAPTURE)
+            elif kind == MODE:
+                self.redactor.barrier(bool(chunk))
+
+    def flush_redacted(self):
+        """At EOF, finalize all retained data without crossing processes.
+
+        A dangling capture marker is ordinary payload and an unclosed
+        capture region emits no capture event, matching the legacy
+        behavior.  Everything still held is released to its original sink.
+        """
+        if self.redactor is None:
+            return
+        if self.tokenizer is not None:
+            for kind, chunk, captured in self.tokenizer.flush():
+                if kind == PAYLOAD:
+                    self.redactor.feed(chunk, captured == CAPTURE)
+                elif kind == MODE:
+                    self.redactor.barrier(bool(chunk))
+        self.redactor.flush()
+        if self.tokenizer is not None:
+            # If a capture region never closed, tokenizer.capturemode is
+            # still true: no OFF barrier (and hence no capture event) was
+            # produced.  Mirror the legacy flag rather than inventing one.
+            self.capturemode = self.tokenizer.capturemode
 
     def toggle_capturemode(self):
         self.capturemode = not self.capturemode
@@ -275,6 +395,11 @@ class POutputDispatcher(PDispatcher):
         self.output_buffer += data
         self.record_output()
         if not data:
+            # Read every byte still available before settling this round:
+            # a dangling capture marker is payload and an unclosed capture
+            # region sends no capture event.  The retained redaction suffix
+            # is finalized here so it can never join a later process run.
+            self.flush_redacted()
             # if we get no data back from the pipe, it means that the
             # child process has ended.  See
             # mail.python.org/pipermail/python-dev/2004-August/046850.html

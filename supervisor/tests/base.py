@@ -523,7 +523,7 @@ class DummyPConfig:
                  redirect_stderr=False,
                  stopsignal=None, stopwaitsecs=10, stopasgroup=False, killasgroup=False,
                  exitcodes=(0,), environment=None, serverurl=None,
-                 requires_running=None):
+                 requires_running=None, redact_secrets=None):
         self.options = options
         self.name = name
         self.command = command
@@ -560,6 +560,7 @@ class DummyPConfig:
         self.autochildlogs_created = False
         self.serverurl = serverurl
         self.requires_running = requires_running
+        self.redact_secrets = redact_secrets
 
     def get_path(self):
         return ["/bin", "/usr/bin", "/usr/local/bin"]

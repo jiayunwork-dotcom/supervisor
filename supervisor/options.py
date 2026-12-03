@@ -958,6 +958,7 @@ class ServerOptions(Options):
         numprocs = integer(get(section, 'numprocs', 1))
         numprocs_start = integer(get(section, 'numprocs_start', 0))
         environment_str = get(section, 'environment', '', do_expand=False)
+        redact_env_str = get(section, 'redact_env', '', do_expand=False)
         stdout_cmaxbytes = byte_size(get(section,'stdout_capture_maxbytes','0'))
         stdout_events = boolean(get(section, 'stdout_events_enabled','false'))
         stderr_cmaxbytes = byte_size(get(section,'stderr_capture_maxbytes','0'))
@@ -1013,6 +1014,9 @@ class ServerOptions(Options):
             # extend expansions for process from [program:x] environment definition
             for k, v in environment.items():
                 expansions['ENV_%s' % k] = v
+
+            redact_secrets = self._parse_redact_env(
+                redact_env_str, environment, section)
 
             directory = get(section, 'directory', None)
 
@@ -1099,6 +1103,7 @@ class ServerOptions(Options):
                 exitcodes=exitcodes,
                 redirect_stderr=redirect_stderr,
                 environment=environment,
+                redact_secrets=redact_secrets,
                 serverurl=serverurl,
                 requires_running=requires_running)
 
@@ -1106,6 +1111,49 @@ class ServerOptions(Options):
 
         programs.sort() # asc by priority
         return programs
+
+    def _parse_redact_env(self, redact_env_str, environment, section):
+        """Resolve the ``redact_env`` option into secret byte strings.
+
+        The option is a comma-separated list of environment variable
+        names; surrounding whitespace around each name is ignored.  The
+        secret is the value the variable gets in this section's expanded
+        ``environment``, encoded to UTF-8.  Error messages name the
+        variable but never include the secret value.
+        """
+        if self.strip_ansi and redact_env_str and redact_env_str.strip():
+            raise ValueError(
+                'redact_env cannot be combined with strip_ansi in '
+                'section %s' % section)
+
+        # A missing or whitespace-only option behaves like it was omitted.
+        if not redact_env_str or not redact_env_str.strip():
+            return None
+
+        names = [part.strip() for part in redact_env_str.split(',')]
+        secrets = []
+        for name in names:
+            if not name:
+                raise ValueError(
+                    'redact_env in section %s contains an empty name'
+                    % section)
+            if name not in environment:
+                raise ValueError(
+                    'redact_env in section %s names undefined environment '
+                    'variable %r' % (section, name))
+            value = environment[name]
+            if not isinstance(value, bytes):
+                value = value.encode('utf-8')
+            if not (1 <= len(value) <= 256):
+                raise ValueError(
+                    'redact_env in section %s names %r whose value is not '
+                    'between 1 and 256 bytes' % (section, name))
+            if b'*' in value:
+                raise ValueError(
+                    'redact_env in section %s names %r whose value contains '
+                    'a "*" character' % (section, name))
+            secrets.append(value)
+        return secrets or None
 
     def _parse_servernames(self, parser, stype):
         options = []
@@ -1914,7 +1962,8 @@ class ProcessConfig(Config):
         'stderr_events_enabled', 'stderr_syslog',
         'stopsignal', 'stopwaitsecs', 'stopasgroup', 'killasgroup',
         'exitcodes', 'redirect_stderr' ]
-    optional_param_names = [ 'environment', 'serverurl', 'requires_running' ]
+    optional_param_names = [ 'environment', 'serverurl', 'requires_running',
+                            'redact_secrets' ]
 
     def __init__(self, options, **params):
         self.options = options
